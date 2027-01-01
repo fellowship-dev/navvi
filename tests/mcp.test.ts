@@ -118,7 +118,7 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
     case "/based":
       return send(200, html("Based", '<h1>Based</h1><a href="page">Relative to the base</a>').replace("<head>", '<head><base href="/deep/">'));
     case "/long":
-      return send(200, html("Long", `<p>${"tide ".repeat(4_050)}</p>`));
+      return send(200, html("Long", `<p>${"tides".repeat(4_050)}</p>`));
     case "/worker":
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p>
         <script>navigator.serviceWorker.register("/sw.js").catch(() => {});</script>`));

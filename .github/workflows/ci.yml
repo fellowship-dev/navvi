@@ -101,6 +101,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: npx camoufox-js fetch
       - name: MCP server with Chromium, driven by agent-browser
+        # Also when the Camoufox download failed: the two browsers are separate proofs.
+        if: ${{ !cancelled() }}
         env:
           NAVVI_BROWSER: chromium
         run: npx vitest run tests/mcp.test.ts
