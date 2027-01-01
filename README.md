@@ -88,15 +88,15 @@ navvi "Extract the book title, price and availability" \
   https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --browser chromium --out books.json
 ```
 
-`NAVVI_BROWSER=chromium` makes the same choice for every run in a shell. Keep the
+`export NAVVI_BROWSER=chromium` makes the same choice for every run in that shell. Keep the
 versions in both download commands: without one, `npx` takes the newest release,
 and navvi does not look for the browser build that release downloads. When the
-browser is missing, navvi stops and prints the command to run.
+browser is missing, navvi stops with one line that names the command to run.
 
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
 
-From source: `git clone https://github.com/fellowship-dev/navvi.git && cd navvi && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm ci && npx playwright install chromium && npm run build`, then `node dist/bin/cli.js …`.
+From source: `git clone https://github.com/fellowship-dev/navvi.git && cd navvi && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm ci && npx playwright install chromium && npm run build`, then `node dist/bin/cli.js … --browser chromium`. Inside the repository `npx playwright` is the pinned one.
 
 ## What you get
 

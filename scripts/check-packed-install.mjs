@@ -5,7 +5,7 @@
 // Needs `npm run build` first and the network: npm's registry and both browser
 // downloads. The browsers go to a temporary directory. No model is called.
 import { execFileSync, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -27,20 +27,32 @@ const env = {
   NAVVI_SKIP_BROWSER_DOWNLOAD: "1",
 };
 delete env.NAVVI_BROWSER;
+// A GitHub token is for the Camoufox download alone (its release lookup is rate
+// limited without one); npm, navvi and Playwright never see it.
+const githubToken = process.env.GITHUB_TOKEN;
+delete env.GITHUB_TOKEN;
+delete env.GH_TOKEN;
+const pins = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const DOWNLOADS = {
+  chromium: ["npx", `playwright@${pins.dependencies.playwright}`, "install", "chromium"],
+  camoufox: ["npx", `camoufox-js@${pins.optionalDependencies["camoufox-js"]}`, "fetch"],
+};
 const npm = (args, dir) => execFileSync("npm", args, { cwd: dir, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
 const say = (line) => console.log(`check-packed-install: ${line}`);
 
 const page = (name, price) => `<!doctype html><title>${name}</title><main><h1>${name}</h1><p class="price">${price}</p></main>`;
 const PAGES = { "/product/red-mug.html": page("Red Mug", "$12.00"), "/product/blue-bowl.html": page("Blue Bowl", "$18.50") };
+const requested = new Set();
 const server = createServer((req, res) => {
   const body = PAGES[req.url];
+  if (body) requested.add(req.url);
   res.writeHead(body ? 200 : 404, { "content-type": "text/html" }).end(body ?? "not found");
 });
 
-/** Runs a command line the way a reader would paste it, and returns its exit code and output. */
-function run(command, args, { shell = false, timeout = 180_000 } = {}) {
+/** Runs one command in the empty directory and returns its exit code and output. */
+function run(command, args, { timeout = 180_000, extraEnv = {} } = {}) {
   return new Promise((done) => {
-    const child = spawn(command, args, { cwd, env, shell, timeout, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(command, args, { cwd, env: { ...env, ...extraEnv }, timeout, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
     child.stdout.on("data", (chunk) => (output += chunk));
     child.stderr.on("data", (chunk) => (output += chunk));
@@ -50,29 +62,39 @@ function run(command, args, { shell = false, timeout = 180_000 } = {}) {
 }
 
 /**
- * The first run of one browser, as a new user meets it: the crawl stops and
- * names a download command, the README gives the same command, the command
- * works, and the same crawl then reads both pages.
+ * The first run of one browser, as a new user meets it: the crawl stops with
+ * one line naming the pinned download command, the README gives the same
+ * command, the command works, and the same crawl then reads both pages.
  */
-async function firstRun(label, flags, urls) {
+async function firstRun(browser, flags, urls) {
+  const label = flags.length ? `${browser} (${flags.join(" ")})` : `${browser} (default)`;
   const crawl = ["product", ...urls, "--mode", "record", "--fields", "name,price:money", "--allow-private-host", "127.0.0.1", "--chooser", "agent", "--agent-mode", "file", ...flags];
+  const download = DOWNLOADS[browser];
+  const command = download.join(" ");
+
   const before = await run("navvi", crawl);
-  const lastLine = before.output.trimEnd().split("\n").at(-1) ?? "";
-  const command = /`(npx [^`]+)`/.exec(lastLine)?.[1];
-  if (before.code === 0 || !command || !/is not downloaded/.test(lastLine)) {
-    throw new Error(`${label}: with no browser downloaded the crawl should end by naming the download command; exit ${before.code}\n${before.output}`);
+  const said = before.output.trim();
+  // The whole output, not its last line: anything above it that names another download sends people to the wrong build.
+  if (before.code !== 1 || said.includes("\n") || !said.startsWith("navvi: ") || !said.includes("is not downloaded") || !said.includes(`Run \`${command}\``)) {
+    throw new Error(`${label}: with no browser downloaded the crawl should exit 1 with one line naming \`${command}\`; exit ${before.code}\n${before.output}`);
   }
-  say(`${label}: without the browser, navvi says: ${lastLine.trim()}`);
+  say(`${label}: without the browser, navvi says only: ${said}`);
   if (!readFileSync(join(installed, "README.md"), "utf8").includes(command)) throw new Error(`${label}: the README does not give the command navvi prints: ${command}`);
 
-  const download = await run(command, [], { shell: true, timeout: 900_000 });
-  if (download.code !== 0) throw new Error(`${label}: \`${command}\` ended with exit ${download.code}\n${download.output}`);
+  const extraEnv = browser === "camoufox" && githubToken ? { GITHUB_TOKEN: githubToken } : {};
+  const fetched = await run(download[0], download.slice(1), { timeout: 900_000, extraEnv });
+  if (fetched.code !== 0) throw new Error(`${label}: \`${command}\` ended with exit ${fetched.code}\n${fetched.output}`);
   say(`${label}: \`${command}\` finished`);
 
+  requested.clear();
   const after = await run("navvi", crawl);
-  // Exit 3 with a questions file: the browser read both pages and the compiler wants answers.
+  // Exit 3 with a questions file: the browser read the pages and the compiler wants answers.
   if (after.code !== 3 || !/needs_human/.test(after.output)) throw new Error(`${label}: the first crawl ended with exit ${after.code}, expected 3 (needs_human)\n${after.output}`);
-  say(`${label}: the first crawl reached its questions (exit 3)`);
+  if (requested.size !== urls.length) throw new Error(`${label}: the browser asked for ${requested.size} of the ${urls.length} pages\n${after.output}`);
+  const questionsFile = /^\s*questions: (.+)$/m.exec(after.output)?.[1];
+  const questions = questionsFile && existsSync(questionsFile) ? JSON.parse(readFileSync(questionsFile, "utf8")).questions : undefined;
+  if (!Array.isArray(questions) || questions.length === 0) throw new Error(`${label}: the run parked no questions in ${questionsFile}\n${after.output}`);
+  say(`${label}: the first crawl read ${requested.size} pages and parked ${questions.length} questions (exit 3)`);
 }
 
 let failure = null;
@@ -100,8 +122,8 @@ try {
 
   await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
   const urls = Object.keys(PAGES).map((path) => `http://127.0.0.1:${server.address().port}${path}`);
-  await firstRun("chromium (--browser chromium)", ["--browser", "chromium"], urls);
-  await firstRun("camoufox (default)", [], urls);
+  await firstRun("chromium", ["--browser", "chromium"], urls);
+  await firstRun("camoufox", [], urls);
 } catch (error) {
   failure = String(error?.stack ?? error);
 } finally {

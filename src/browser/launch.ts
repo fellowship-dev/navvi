@@ -195,34 +195,3 @@ export async function buildCrawleeLaunchContext(spec: LaunchSpec, diagnostics: L
   if (userDataDir) launchContext.userDataDir = userDataDir;
   return { launchContext, browserPoolOptions: { ...pool, useFingerprints: true }, userAgentFamily: "chromium", userDataDir };
 }
-
-/** The exact versions of the two browser packages this release depends on. */
-export interface BrowserPins {
-  playwright: string;
-  camoufox: string;
-}
-
-/**
- * The command that downloads a browser. It names the pinned version because
- * outside a project `npx` resolves the newest release, and that release
- * downloads a browser build the pinned package does not look for.
- */
-export function browserDownloadCommand(browser: BrowserName, pins: BrowserPins): string {
-  return browser === "camoufox" ? `npx camoufox-js@${pins.camoufox} fetch` : `npx playwright@${pins.playwright} install chromium`;
-}
-
-/**
- * What to tell someone whose browser was never downloaded, or undefined when
- * the error is about anything else. Playwright and camoufox-js report it in
- * their own words, which name commands that fetch the wrong version.
- */
-export function missingBrowserMessage(error: unknown, pins: BrowserPins): string | undefined {
-  let text = "";
-  for (let at: unknown = error, depth = 0; at instanceof Error && depth < 5; at = at.cause, depth++) text += `${at.message}\n`;
-  const chromium = browserDownloadCommand("chromium", pins);
-  if (/camoufox fetch/i.test(text)) {
-    return `Camoufox, the default browser, is not downloaded. Run \`${browserDownloadCommand("camoufox", pins)}\` and start again. To use Chromium instead, run \`${chromium}\` and add \`--browser chromium\`.`;
-  }
-  if (/Executable doesn't exist at .*chrom/i.test(text)) return `Chromium is not downloaded. Run \`${chromium}\` and start again.`;
-  return undefined;
-}

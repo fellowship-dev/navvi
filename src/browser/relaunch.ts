@@ -252,3 +252,41 @@ export function createLaunchCounter(log: (message: string) => void, env: NodeJS.
     },
   };
 }
+
+/** The exact versions of the two browser packages this release depends on. */
+export interface BrowserPins {
+  playwright: string;
+  camoufox: string;
+}
+
+/**
+ * The command that downloads a browser. It names the pinned version because
+ * outside a project `npx` resolves the newest release, and that release
+ * downloads a browser build the pinned package does not look for.
+ */
+export function browserDownloadCommand(browser: "camoufox" | "chromium", pins: BrowserPins): string {
+  return browser === "camoufox" ? `npx camoufox-js@${pins.camoufox} fetch` : `npx playwright@${pins.playwright} install chromium`;
+}
+
+/**
+ * The browser that was never downloaded, or undefined when the error is about
+ * anything else. It matches the sentences camoufox-js 0.12.0 and Playwright
+ * 1.60.0 throw and the directory Playwright keeps Chromium in, so a path or a
+ * file name that merely contains a browser's name is not taken for one.
+ */
+export function missingBrowser(error: unknown): "camoufox" | "chromium" | undefined {
+  for (const line of causeChain(error)) {
+    if (/Version information not found at .+ Please run `camoufox fetch` to install/.test(line)) return "camoufox";
+    if (/Executable doesn't exist at .*[\\/]chromium(?:_headless_shell)?-\d+[\\/]/.test(line)) return "chromium";
+  }
+  return undefined;
+}
+
+/** What to tell someone whose browser was never downloaded; undefined for every other error. */
+export function missingBrowserMessage(error: unknown, pins: BrowserPins): string | undefined {
+  const browser = missingBrowser(error);
+  if (browser === undefined) return undefined;
+  const chromium = browserDownloadCommand("chromium", pins);
+  if (browser === "chromium") return `Chromium is not downloaded. Run \`${chromium}\` and start again.`;
+  return `Camoufox, the default browser, is not downloaded. Run \`${browserDownloadCommand("camoufox", pins)}\` and start again. To use Chromium instead, run \`${chromium}\` and add \`--browser chromium\`.`;
+}

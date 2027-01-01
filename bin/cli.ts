@@ -11,7 +11,7 @@ import { NotifyConfigurationError, createNotifier } from "../src/cli/notify.js";
 import { formatRows, type OutputFormat, type Row } from "../src/cli/output.js";
 import { createChooser, findOnPath, HARNESS_LABEL, loadAnswersFile, mergeAnswers, missingCredentialsMessage, NavviError, NeedsHumanError, readQuestionsFile, resolveDefaultChooser, type Chooser, type StoredAnswer } from "../src/chooser/index.js";
 import { bank, UnknownHeuristicError, type Overrides } from "../src/heuristics/index.js";
-import { missingBrowserMessage, type BrowserPins } from "../src/browser/launch.js";
+import { missingBrowserMessage, type BrowserPins } from "../src/browser/relaunch.js";
 import { defaultBrowser, isAllowedUrl, parseFieldSpecs, type Chooser as ChooserId, type SourceSelection } from "../src/input/schema.js";
 import { chooserLines, heuristicBlock, heuristicsBlock, makeStatus, makeStop, specBlock, workBlock } from "../src/cli/render.js";
 import { make as runMake, openPages, writeCompiledTemplate, type MakeStatus, type WrittenArtifacts } from "../src/make/index.js";

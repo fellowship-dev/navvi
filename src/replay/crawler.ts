@@ -5,7 +5,7 @@ import { PlaywrightCrawler, ProxyConfiguration, type Configuration, type Dataset
 import type { BrowserContext, Page, Request } from "playwright";
 import { Charger, billDecisions, chargeAnswered, type ChargingActor } from "../billing/charge.js";
 import { buildCrawleeLaunchContext, restoreProfileCookies, saveProfileCookies } from "../browser/launch.js";
-import { createLaunchCounter, formatLaunchFailure, isLaunchFailure, launchFailureReport, resolveRelaunchKnobs, type RelaunchKnobs } from "../browser/relaunch.js";
+import { createLaunchCounter, formatLaunchFailure, isLaunchFailure, launchFailureReport, missingBrowser, resolveRelaunchKnobs, type RelaunchKnobs } from "../browser/relaunch.js";
 import { captureJson, describeSkips, newestUsableResponse, type Capture, type CapturedResponse } from "../browser/network-capture.js";
 import { defaultResolver, hostOf, isAllowedRequestUrl, makeHostCheck, registrableDomain, type HostResolver } from "../browser/policy.js";
 import { ConfigurationError, createChooser, NavviError, NeedsHumanError, StateTooLargeError, summarizeUsage, type Chooser } from "../chooser/index.js";
@@ -2210,7 +2210,9 @@ export async function runCrawl(input: RunInput, deps: CrawlDeps = {}): Promise<R
     // the key-value store so it survives the log.
     if (isLaunchFailure(error)) {
       const report = launchFailureReport(error, launchCounter.launches, relaunchKnobs, env);
-      ctxLog(formatLaunchFailure(report));
+      // A browser that was never downloaded is answered by the CLI in one line; the report's
+      // upstream text names download commands that fetch the wrong version. It is still stored.
+      if (missingBrowser(error) === undefined) ctxLog(formatLaunchFailure(report));
       await actor
         .openKeyValueStore()
         .then((store) => store.setValue("LAUNCH_FAILURE", report))
