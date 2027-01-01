@@ -11,6 +11,7 @@ import { NotifyConfigurationError, createNotifier } from "../src/cli/notify.js";
 import { formatRows, type OutputFormat, type Row } from "../src/cli/output.js";
 import { createChooser, findOnPath, HARNESS_LABEL, loadAnswersFile, mergeAnswers, missingCredentialsMessage, NavviError, NeedsHumanError, readQuestionsFile, resolveDefaultChooser, type Chooser, type StoredAnswer } from "../src/chooser/index.js";
 import { bank, UnknownHeuristicError, type Overrides } from "../src/heuristics/index.js";
+import { missingBrowserMessage, type BrowserPins } from "../src/browser/relaunch.js";
 import { defaultBrowser, isAllowedUrl, parseFieldSpecs, type Chooser as ChooserId, type SourceSelection } from "../src/input/schema.js";
 import { chooserLines, heuristicBlock, heuristicsBlock, makeStatus, makeStop, specBlock, workBlock } from "../src/cli/render.js";
 import { make as runMake, openPages, writeCompiledTemplate, type MakeStatus, type WrittenArtifacts } from "../src/make/index.js";
@@ -81,17 +82,34 @@ export function exitCodeFor(status: RunStatus): number {
   }
 }
 
-export function packageVersion(): string {
+interface PackageJson {
+  name?: string;
+  version?: string;
+  dependencies?: Record<string, string>;
+  optionalDependencies?: Record<string, string>;
+}
+
+function packageJson(): PackageJson {
   let dir = dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 5; i++) {
     const file = join(dir, "package.json");
     if (existsSync(file)) {
-      const pkg = JSON.parse(readFileSync(file, "utf8")) as { name?: string; version?: string };
-      if (pkg.name === "navvi" && pkg.version) return pkg.version;
+      const pkg = JSON.parse(readFileSync(file, "utf8")) as PackageJson;
+      if (pkg.name === "navvi" && pkg.version) return pkg;
     }
     dir = dirname(dir);
   }
-  return "0.0.0";
+  return {};
+}
+
+export function packageVersion(): string {
+  return packageJson().version ?? "0.0.0";
+}
+
+/** The browser packages at the versions this release pins, for the download commands. */
+export function browserPins(): BrowserPins {
+  const pkg = packageJson();
+  return { playwright: pkg.dependencies?.playwright ?? "latest", camoufox: pkg.optionalDependencies?.["camoufox-js"] ?? "latest" };
 }
 
 // ---------------------------------------------------------------- secrets
@@ -440,7 +458,8 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
       io.stderr.write(`navvi: ${error.status}: ${error.message}\n`);
       return exitCodeFor(error.status);
     }
-    io.stderr.write(`navvi: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+    const missingBrowser = missingBrowserMessage(error, browserPins());
+    io.stderr.write(`navvi: ${missingBrowser ?? (error instanceof Error ? (error.stack ?? error.message) : String(error))}\n`);
     return EXIT.short;
   }
 }

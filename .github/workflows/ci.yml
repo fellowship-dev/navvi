@@ -6,7 +6,8 @@ on:
 jobs:
   test:
     name: Offline tests and build (Chromium)
-    runs-on: ubuntu-latest
+    # Playwright 1.60.0 refuses to install Chromium on Ubuntu 26.04, which `ubuntu-latest` now is.
+    runs-on: ubuntu-24.04
     env:
       # Tests use the browser installed below; GitHub already sets CI=true.
       NAVVI_BROWSER: chromium
@@ -32,6 +33,39 @@ jobs:
         run: npm test
       - name: Build package and copy browser assets
         run: npm run build
+  packed-install:
+    # What someone who installs navvi gets: the packed package, no lockfile,
+    # today's registry, and a first run with each browser.
+    name: Packed install and first run (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu 24.04 for the same reason as the test job.
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install the system libraries the browsers need
+        if: runner.os == 'Linux'
+        run: npx playwright install-deps chromium firefox
+      - name: Build package and copy browser assets
+        run: npm run build
+      - name: Install the packed package without the lockfile and follow the first run
+        env:
+          # camoufox-js asks the GitHub API for its release; unauthenticated calls from shared runners are rate
+          # limited. The script hands this read-only token to that one download and to nothing else.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/check-packed-install.mjs
   push-actor:
     # The beta build on Apify follows every green main; `latest` stays a manual promote.
     # Needs the APIFY_TOKEN repository secret; without it the job is skipped, not failed.

@@ -114,6 +114,21 @@ One compiler, Jev first.
   pointer to `--help`; `make` ends with its status and exit code; `rationale.md`
   says why a selector was kept; a prompt run whose every start URL is 404/410
   stops before any model call.
+- **A fresh install works again.** `apify` accepts any `@crawlee/core` 3.x from
+  3.14.1, while Navvi pinned `crawlee` 3.18.1 exactly, so npm installed two copies
+  of `@crawlee/core` once 3.18.2 was out and every crawl ended in
+  ``ArgumentError: Expected property object `config` `` (global install) or
+  `Detected incompatible Crawlee version` (local install). Navvi now takes `crawlee`
+  `^3.18.1`, which resolves to the same release.
+- **A first run finds its browser.** After a global install, `npx playwright
+  install chromium` took the newest Playwright and downloaded a Chromium build
+  that navvi's pinned Playwright does not look for, and where npm blocks install
+  scripts Camoufox was never downloaded. The README now gives both downloads with
+  their versions (`npx camoufox-js@0.12.0 fetch` for Camoufox, the default;
+  `npx playwright@1.60.0 install chromium` with `--browser chromium`), and a run
+  with no browser ends in one line naming the command instead of a stack trace.
+  CI installs the packed package without the lockfile on Linux and macOS and
+  follows that first run with both browsers.
 - **Release.** `npm publish` builds first, so `dist/` cannot ship stale.
 - **Docs and demos.** New README; `docs/decisions-race.gif` (the same 19 real
   navigation decisions: Jev 3.6× faster than Haiku over the API, 8–11× faster than

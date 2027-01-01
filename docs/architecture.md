@@ -58,6 +58,7 @@ graph TD
   browser <--> scraper
   input <--> scraper
   bin --> billing
+  bin --> browser
   bin --> chooser
   bin --> cli
   bin --> heuristics

@@ -71,18 +71,32 @@ Node 22+.
 
 ```bash
 npm install -g navvi
-npx playwright install chromium
+npx camoufox-js@0.12.0 fetch
 navvi "Extract the book title, price and availability" \
-  https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --browser chromium --out books.json
+  https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --out books.json
 ```
 
 Run the same command again, or point it at another page of the same kind
 (`…/sharp-objects_997/index.html`): the saved scraper answers with zero model calls.
 
+Camoufox is the default browser, and the second line downloads it (about 2.5 GB
+on disk on Linux). To use Chromium instead, download it and pass `--browser chromium`:
+
+```bash
+npx playwright@1.60.0 install chromium
+navvi "Extract the book title, price and availability" \
+  https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --browser chromium --out books.json
+```
+
+`export NAVVI_BROWSER=chromium` makes the same choice for every run in that shell. Keep the
+versions in both download commands: without one, `npx` takes the newest release,
+and navvi does not look for the browser build that release downloads. When the
+browser is missing, navvi's error is one line that names the pinned download command.
+
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
 
-From source: `git clone https://github.com/fellowship-dev/navvi.git && cd navvi && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm ci && npx playwright install chromium && npm run build`, then `node dist/bin/cli.js …`.
+From source: `git clone https://github.com/fellowship-dev/navvi.git && cd navvi && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm ci && npx playwright install chromium && npm run build`, then `node dist/bin/cli.js … --browser chromium`. Inside the repository `npx playwright` is the pinned one.
 
 ## What you get
 
