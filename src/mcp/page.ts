@@ -46,8 +46,9 @@ export interface PageContent {
 
 /**
  * Reads the script's answer. The script runs where the page's own code runs,
- * so the answer is checked like anything else a page says: the wrong shape is
- * an empty page, never an error and never something other than strings.
+ * so the answer is checked like anything else a page says: an answer that is
+ * not an object is an empty page, a field of the wrong type is left empty, and
+ * nothing in it is an error.
  */
 export function parsePageContent(answer: unknown): PageContent {
   let value: unknown = answer;

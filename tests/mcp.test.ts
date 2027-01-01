@@ -105,6 +105,9 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, html("Boundary", `<p>${"x".repeat(20_000)} and more words after the limit</p>`));
     case "/boundary-label":
       return send(200, html("Boundary label", `<p>One link's name runs past the limit at a space.</p><a href="/tides">${"n".repeat(200)} and more</a>`));
+    case "/exact":
+      // 19,799 characters, a space and a 200-character link: exactly at the text limit and at the label limit.
+      return send(200, html("Exact", `<p>${"x".repeat(19_799)} <a href="/tides">${"n".repeat(200)}</a></p>`));
     case "/chapters":
       return send(200, html("Chapters", `<h1>Chapters</h1><ol>${Array.from({ length: 12 }, (_, i) => `<li><a href="/chapter/${i + 1}">Chapter ${i + 1}</a></li>`).join("")}</ol>`));
     case "/many":
@@ -277,6 +280,40 @@ describe("the gateway", () => {
     await allowed.close();
     expect(answer.status).toBe(200);
     expect(answer.body).toContain("High water at noon.");
+  });
+
+  it("tells the navigator about a granted part it refused, so the page is not complete", async () => {
+    const port = new URL(site.origin).port;
+    const parts = `http://parts.example:${port}`;
+    const grant = parseGrant([site.origin, parts], ["127.0.0.1"]);
+    // parts.example is granted by name, resolves to loopback, and was not named as a private host.
+    const guarded = await startGateway(grant, async () => ["127.0.0.1"]);
+    const before = site.seen.length;
+    const driver: PageDriver = {
+      browser: "chromium",
+      name: "agent-browser",
+      // A page that asks for one part from the other granted origin, the way a browser would: through the gateway.
+      async read(url) {
+        const requests = [url];
+        if (url.endsWith("/with-part")) {
+          requests.push(`${parts}/tides`);
+          expect((await viaGateway(guarded, `${parts}/tides`)).status).toBe(403);
+        }
+        return { url, status: 200, title: "T", text: "some text", links: [], requests };
+      },
+      async close() {},
+    };
+    const navigator = new Navigator({ grant, start: async () => driver, unreached: guarded.takeUnreached });
+    const page = await navigator.navigate({ operation: "read", url: `${site.origin}/with-part` });
+    expect(page).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
+    expect(page.reason).toContain("resolves to a private address");
+    // The refusal belonged to that read; the next page asked for nothing that was refused.
+    expect(await navigator.navigate({ operation: "read", url: `${site.origin}/alone` })).toMatchObject({ outcome: "complete" });
+    // A refusal from before a read is not counted against it.
+    expect((await viaGateway(guarded, `${parts}/tides`)).status).toBe(403);
+    expect(await navigator.navigate({ operation: "read", url: `${site.origin}/alone` })).toMatchObject({ outcome: "complete" });
+    await guarded.close();
+    expect(site.seen.length).toBe(before);
   });
 });
 
@@ -651,6 +688,13 @@ describe("navvi mcp, through an MCP client", () => {
     const boundaryLabel = await read(`${site.origin}/boundary-label`);
     expect(boundaryLabel).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
     expect(boundaryLabel.links![0]!.text).toBe("n".repeat(200));
+
+    // Exactly at the limits, nothing was cut.
+    const exact = await read(`${site.origin}/exact`);
+    expect(exact.reason).toBeUndefined();
+    expect(exact).toMatchObject({ outcome: "complete" });
+    expect(exact.text).toHaveLength(20_000);
+    expect(exact.links![0]!.text).toBe("n".repeat(200));
 
     const many = await read(`${site.origin}/many`);
     expect(many).toMatchObject({ outcome: "partial", reason: "the links were cut at 200" });

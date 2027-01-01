@@ -163,8 +163,10 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     // Asked for after the text was taken, so the list covers the whole read.
     const requests = await recorded();
     const shown = originOf(content.url) !== null ? content.url : text(record((await one(["get", "url"])).data).url);
-    // The status is the one of the document that was read, or it is not known.
-    const document = requests.filter((request) => request.resourceType === "Document" && withoutFragment(text(request.url)) === withoutFragment(shown)).at(-1);
+    // The status is the one of the document that was read. agent-browser does not say which frame a request
+    // belongs to, so when two documents were asked for at that address the status is not known.
+    const documents = requests.filter((request) => request.resourceType === "Document" && withoutFragment(text(request.url)) === withoutFragment(shown));
+    const document = documents.length === 1 ? documents[0] : undefined;
     return {
       url: shown || url,
       status: typeof document?.status === "number" ? document.status : null,

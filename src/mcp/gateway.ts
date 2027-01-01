@@ -25,6 +25,12 @@ import { endpointOf, originOf, type Grant } from "./grant.js";
 export interface Gateway {
   /** The proxy URL the browser is started with. */
   readonly url: string;
+  /**
+   * The granted hosts this gateway refused to connect to since the last call:
+   * a name that resolved to a private address, or did not resolve. The list is
+   * emptied by the call. A request outside the grant is not in it.
+   */
+  takeUnreached(): string[];
   close(): Promise<void>;
 }
 
@@ -46,6 +52,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
+  const unreached = new Set<string>();
 
   /** The address to connect to for a granted host, checked at the moment of connecting. */
   async function addressFor(host: string): Promise<Verdict> {
@@ -54,11 +61,14 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     try {
       addresses = await resolve(host.replace(/\.$/, ""));
     } catch {
+      unreached.add(host);
       return { ok: false, status: 502 };
     }
     const first = addresses[0];
-    if (first === undefined) return { ok: false, status: 502 };
-    if (!grant.allowPrivateHosts.includes(host) && addresses.some(isPrivateAddress)) return { ok: false, status: 403 };
+    if (first === undefined || (!grant.allowPrivateHosts.includes(host) && addresses.some(isPrivateAddress))) {
+      unreached.add(host);
+      return { ok: false, status: first === undefined ? 502 : 403 };
+    }
     return { ok: true, address: first };
   }
 
@@ -154,6 +164,11 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
 
   return {
     url: `http://127.0.0.1:${port}`,
+    takeUnreached: () => {
+      const hosts = [...unreached];
+      unreached.clear();
+      return hosts;
+    },
     close: () =>
       new Promise<void>((done) => {
         for (const socket of sockets) socket.destroy();

@@ -35,7 +35,7 @@ export async function runMcp(options: McpOptions): Promise<void> {
   const driverOptions = { gatewayUrl: gateway.url, headed: options.headed };
   // Chromium goes through agent-browser. Camoufox cannot: agent-browser refuses it, so Playwright drives it.
   const start = (): Promise<PageDriver> => (options.browser === "chromium" ? startAgentBrowser(driverOptions, options.pins) : startPlaywright(driverOptions, options.pins));
-  const navigator = new Navigator({ grant, start });
+  const navigator = new Navigator({ grant, start, unreached: gateway.takeUnreached });
   const server = createMcpServer(navigator, grant, options.version);
 
   const closed = new Promise<void>((done) => {

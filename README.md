@@ -255,7 +255,7 @@ A granted name that resolves to a private address is refused too, unless
 | `outcome` | Meaning |
 |---|---|
 | `complete` | The page loaded with a status below 400, has visible text, nothing was cut, and no request the page or its frames made while it was read was refused. `close` also answers `complete`. |
-| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which, and `refused` lists the origins. |
+| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which, and `refused` lists the origins. |
 | `denied` | The address, the link or a redirect is outside the grant. Nothing was sent there. `granted` lists what is allowed. A `ref` that is not a link of the page last read is `denied` too. |
 | `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. |
 
@@ -269,7 +269,7 @@ address, in document order, in both browsers. `--headed` shows the window.
 
 **What it does not do.** It does not sign in, fill forms, click, download or
 upload. A service worker's requests are held to the grant like any other, but a
-refused one is not listed in `refused`. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched
+refused one may be missing from `refused`. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched
 off, and the browser's own DNS lookups are not filtered. Another program on the
 same machine can use the proxy port while the server runs, and reaches only the
 granted origins through it. Page text is untrusted: the tool returns it as data,

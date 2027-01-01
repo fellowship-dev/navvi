@@ -63,9 +63,14 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
 
   const requests: string[] = [];
   let lastDocument: string | undefined;
+  /** The documents the tab itself was sent to during the current attempt, redirects included. */
+  const documents: string[] = [];
   page.on("request", (request) => {
     requests.push(request.url());
-    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) lastDocument = request.url();
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      lastDocument = request.url();
+      documents.push(request.url());
+    }
   });
   page.on("websocket", (socket) => requests.push(socket.url()));
 
@@ -74,6 +79,7 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     requests.length = 0;
     lastDocument = undefined;
     const opened = await openWithRetry(async () => {
+      documents.length = 0;
       const response = await page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
       return response === null ? null : { url: response.url(), status: response.status() };
     });
@@ -83,8 +89,10 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     // One evaluation gives the address, the title, the text and the links, so they are of one document.
     const content = parsePageContent(await page.evaluate(READ_PAGE));
     const shown = originOf(content.url) !== null ? content.url : page.url();
-    // The status is the one of the document that was read, or it is not known.
-    const answered = opened.response !== null && withoutFragment(opened.response.url) === withoutFragment(shown);
+    // The status is the one of the document that was read: the response is for its address, and the tab was
+    // sent there once. A page that loaded itself again has a second document at that address; its status is not known.
+    const loads = documents.filter((document) => withoutFragment(document) === withoutFragment(shown)).length;
+    const answered = opened.response !== null && withoutFragment(opened.response.url) === withoutFragment(shown) && loads === 1;
     return {
       url: originOf(shown) !== null ? shown : (lastDocument ?? url),
       status: answered ? opened.response!.status : null,

@@ -9,13 +9,16 @@ import { isGranted, originOf, type Grant } from "./grant.js";
  *
  * - `complete`: the page loaded with a status below 400, has visible text,
  *   nothing was cut, and no request the page or its frames made while it was
- *   read was refused. A worker's requests are held to the grant by the gateway
- *   but are not part of what a driver reports.
+ *   read was refused. A worker's requests are held to the grant by the gateway,
+ *   but a browser may not report them as the page's, so a refused one may be
+ *   missing from `refused`.
  * - `partial`: the page loaded, but the capture is not the whole page: it has
- *   no visible text, some of what it asked for is outside the grant, or the
- *   text, the links or a link's text were cut at a limit. `reason` says which.
+ *   no visible text, some of what it asked for was refused, the text, the
+ *   links or a link's text were cut at a limit, or the status of the document
+ *   is not known. `reason` says which.
  * - `denied`: the grant refused the request before the browser was asked, or a
- *   redirect left the grant. Nothing was sent to the refused origin.
+ *   redirect left the grant. Nothing was sent to the refused origin. A `ref`
+ *   that is not a link of the page last read is `denied` too.
  * - `blocked`: the browser could not read the page: it did not load, it
  *   answered with an error status, or the browser could not start.
  */
@@ -68,6 +71,8 @@ export interface NavigatorOptions {
   grant: Grant;
   /** Starts the browser. Called on the first read, and again after `close`. */
   start: () => Promise<PageDriver>;
+  /** The granted hosts the gateway could not connect to since it was last asked; see `Gateway.takeUnreached`. */
+  unreached?: () => string[];
 }
 
 /**
@@ -136,6 +141,8 @@ export class Navigator {
 
     let capture: PageCapture;
     let driver: PageDriver;
+    // What the gateway refused before this read is not about this page.
+    this.options.unreached?.();
     try {
       driver = this.driver ??= await this.options.start();
       capture = await driver.read(source);
@@ -145,6 +152,7 @@ export class Navigator {
       const said = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
       return { outcome: "blocked", source, reason: error instanceof DriverError ? said : `the browser failed: ${said}` };
     }
+    const unreached = this.options.unreached?.() ?? [];
     const by = { browser: driver.browser, driver: driver.name };
     // A new page was asked for: the links of the one before are no longer on screen.
     this.links.clear();
@@ -188,6 +196,7 @@ export class Navigator {
     const reasons: string[] = [];
     if (text === "") reasons.push("the page has no visible text");
     if (refused.length > 0) reasons.push(`the page asked for ${refused.length === 1 ? "an origin" : "origins"} outside the grant, which ${refused.length === 1 ? "was" : "were"} refused`);
+    if (unreached.length > 0) reasons.push(`the page asked for ${unreached.join(", ")}, which is granted but resolves to a private address or does not resolve, and was refused`);
     if (textCut) reasons.push(`the text was cut at ${LIMITS.textChars} characters`);
     if (linksCut) reasons.push(`the links were cut at ${LIMITS.links}`);
     if (labelsCut > 0) reasons.push(`${labelsCut === 1 ? "a link's text was" : `the text of ${labelsCut} links was`} cut at ${LIMITS.linkTextChars} characters`);
