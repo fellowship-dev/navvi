@@ -1,8 +1,10 @@
 import { LIMITS } from "./navigator.js";
 
 /**
- * The one script this server runs in a page. It is fixed: nothing a tool
- * caller writes is part of it, and no tool takes a script.
+ * The script this server reads a page with. It is fixed: nothing a tool
+ * caller writes is part of it, and no tool takes a script. (With Chromium the
+ * driver registers one more fixed script, which only notes the origins of the
+ * WebSockets a page opens; see `NOTE_SOCKETS` in `agent-browser.ts`.)
  *
  * Both drivers send it, so "visible text" and "a link" mean the same thing in
  * Chromium and in Camoufox:

@@ -53,7 +53,7 @@ export function profileDir(spec: LaunchSpec): string | undefined {
  * run uses it instead of the cache layout camoufox-js's own version expects;
  * `NAVVI_CAMOUFOX_PATH` does the same anywhere else.
  */
-async function camoufoxLaunchOptions(spec: { headed?: boolean | undefined; proxyUrl?: string | undefined; proxyOnly?: boolean | undefined }): Promise<LaunchOptions> {
+export async function camoufoxLaunchOptions(spec: { headed?: boolean | undefined; proxyUrl?: string | undefined; proxyOnly?: boolean | undefined }): Promise<LaunchOptions> {
   const { launchOptions } = await import("camoufox-js");
   const executable = process.env.NAVVI_CAMOUFOX_PATH || process.env.APIFY_DEFAULT_BROWSER_PATH;
   if (!executable) await requireCamoufoxDownloaded();

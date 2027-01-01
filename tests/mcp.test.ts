@@ -140,6 +140,11 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
     case "/sub-form":
       return send(200, html("Form", `<h1>Form</h1><p>This page sends a form to another origin.</p>
         <form id="go" method="post" action="${out}/landed"><input name="word" value="tide"></form><script>document.getElementById("go").submit();</script>`));
+    case "/sub-inside":
+      // The tab is sent on, and stays inside the grant.
+      return send(200, html("Refresh inside", "<h1>Refresh inside</h1><p>This page sends the tab to another page of its own origin.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/tides">'));
+    case "/sub-inside-broken":
+      return send(200, html("Location inside", '<h1>Location inside</h1><p>This page sends the tab to a page of its own origin that fails.</p><script>location.href = "/broken";</script>'));
     case "/worker":
       // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">
@@ -401,6 +406,31 @@ describe("the gateway", () => {
     expect(held).toBeLessThan(1_600);
     expect([QUIET_MS, QUIET_LIMIT_MS]).toEqual([500, 3_000]);
     await quick.close();
+  });
+
+  it("is not quiet while a request waits for its decision", async () => {
+    const port = new URL(site.origin).port;
+    const named = `http://harbour.example:${port}`;
+    const before = site.seen.length;
+    // The name takes 400 ms to resolve, to loopback, which was not allowed: the request is refused when it has.
+    const slow = await startGateway(
+      parseGrant([named]),
+      async () => {
+        await settle(400);
+        return ["127.0.0.1"];
+      },
+      { quietMs: 100, quietLimitMs: 2_000 },
+    );
+    const undecided = viaGateway(slow, `${named}/tides`);
+    // Longer than the quiet time after the request arrived, and it is still undecided.
+    await settle(200);
+    const started = Date.now();
+    await slow.quiet();
+    // The decision comes 200 ms after this call. Counting arrivals alone, the moment would have come after 100.
+    expect(Date.now() - started).toBeGreaterThanOrEqual(170);
+    expect((await undecided).status).toBe(403);
+    await slow.close();
+    expect(site.seen.length).toBe(before);
   });
 });
 
@@ -939,6 +969,8 @@ describe("navvi mcp, through an MCP client", () => {
   }, 120_000);
 
   it("denies a page that sends the tab to another origin, naming that origin, on every read", async () => {
+    // From a new browser, as above: the first seconds are when a refresh was read before it happened.
+    await navigate({ operation: "close" });
     for (const path of ["/sub-meta", "/sub-location", "/sub-form"]) {
       for (let round = 1; round <= REPEATS; round++) {
         const page = await read(`${site.origin}${path}`);
@@ -950,13 +982,33 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 300_000);
 
+  it("reads the page a page sends the tab to inside the grant, and says when that page fails", async () => {
+    const moved = await read(`${site.origin}/sub-inside`);
+    expect(moved).toMatchObject({ source: `${site.origin}/sub-inside`, url: `${site.origin}/tides`, title: "Tide table" });
+    expect(moved.text).toContain("High water at noon.");
+    const failing = await read(`${site.origin}/sub-inside-broken`);
+    expect(failing).toMatchObject({ source: `${site.origin}/sub-inside-broken`, url: `${site.origin}/broken` });
+    if (browser === "camoufox") {
+      // Playwright says which response is the tab's, so the status is the one of the page the tab was sent to.
+      expect(moved).toMatchObject({ outcome: "complete", status: 200 });
+      expect(failing).toMatchObject({ outcome: "blocked", status: 500 });
+      expect(failing.text).toBeUndefined();
+    } else {
+      // agent-browser does not say which frame a request belongs to, so the status of a page the tab was sent to is not known.
+      for (const page of [moved, failing]) {
+        expect(page).toMatchObject({ outcome: "partial", reason: "the browser did not report the page's status" });
+        expect(page.status).toBeUndefined();
+      }
+    }
+  }, 120_000);
+
   it("refuses input it does not know with an input error, and reads nothing", async () => {
     const before = site.seen.length;
-    const answer = (args: Record<string, string>): Promise<{ failed: boolean; said: string }> =>
-      client.callTool({ name: "navigate", arguments: args }).then(
-        (result) => ({ failed: result.isError === true, said: JSON.stringify(result.content) }),
-        (error: unknown) => ({ failed: true, said: error instanceof Error ? error.message : String(error) }),
-      );
+    // The SDK answers an input error as a tool error that carries the code: the call returns, with `isError` set.
+    const answer = async (args: Record<string, string>): Promise<{ failed: boolean; said: string }> => {
+      const result = await client.callTool({ name: "navigate", arguments: args });
+      return { failed: result.isError === true, said: (result.content as Array<{ text: string }>)[0]!.text };
+    };
     const url = `${site.origin}/tides`;
     // An operation the tool does not have, and fields it does not have beside one it has.
     const cases: Array<[Record<string, string>, string]> = [
@@ -968,7 +1020,7 @@ describe("navvi mcp, through an MCP client", () => {
     for (const [args, field] of cases) {
       const { failed, said } = await answer(args);
       expect(failed, said).toBe(true);
-      expect(said).toContain("-32602");
+      expect(said).toMatch(/^MCP error -32602: /);
       expect(said).toContain(field);
     }
     expect(site.seen.length).toBe(before);

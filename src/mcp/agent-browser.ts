@@ -54,19 +54,22 @@ const ERROR_PAGE = "chrome-error:";
 
 /**
  * agent-browser reports a page's requests and leaves its WebSockets out. This
- * script runs in every document before the page's own and writes the address of
- * each WebSocket the page or a frame opens to the console, where `console`
- * reads it. It changes nothing else about `WebSocket`. Like the page script,
- * it runs inside the page: a page can write such a line itself, which only
- * makes its own read `partial`.
+ * script runs in every document before the page's own and writes the origin of
+ * each WebSocket a page or a frame opens to the console, where `console` reads
+ * it. The socket is made first, so the origin is the one the browser resolved
+ * and an address the browser rejects is not noted; the path and the query stay
+ * out of the console. It changes nothing else about `WebSocket`. Like the page
+ * script, it runs inside the page: a page can write such a line itself, which
+ * only makes its own read `partial`. A worker has no such script.
  */
 const SOCKET_NOTE = "navvi-websocket ";
 const NOTE_SOCKETS = `(() => {
   const note = console.debug.bind(console);
   window.WebSocket = new Proxy(window.WebSocket, {
     construct(target, args, newTarget) {
-      try { note(${JSON.stringify(SOCKET_NOTE)} + new URL(String(args[0]), location.href).href); } catch {}
-      return Reflect.construct(target, args, newTarget);
+      const socket = Reflect.construct(target, args, newTarget);
+      try { note(${JSON.stringify(SOCKET_NOTE)} + new URL(socket.url).origin); } catch {}
+      return socket;
     },
   });
 })();
@@ -169,7 +172,16 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     return Array.isArray(asked) ? asked.map(record) : [];
   }
 
-  /** The addresses of the WebSockets the page and its frames opened since the console was last cleared. */
+  /**
+   * The last document the browser asked for. After a load that failed, or behind Chromium's own error page, it is
+   * the address the tab was sent to. agent-browser does not say which frame a request belongs to, so a frame the
+   * page added after sending the tab on would be taken for it.
+   */
+  function lastDocument(requests: Array<Record<string, unknown>>): Record<string, unknown> | undefined {
+    return requests.filter((request) => request.resourceType === "Document").at(-1);
+  }
+
+  /** The origins of the WebSockets the page and its frames opened since the console was last cleared. */
   async function sockets(): Promise<string[]> {
     const messages = record((await one(["console"])).data).messages;
     return (Array.isArray(messages) ? messages : []).map((message) => text(record(message).text)).filter((line) => line.startsWith(SOCKET_NOTE)).map((line) => line.slice(SOCKET_NOTE.length));
@@ -188,7 +200,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       const requests = await recorded();
       const shown = text(record((await one(["get", "url"])).data).url);
       // A failed load leaves Chromium on its own error page; the document it asked for is the address that matters.
-      const last = requests.filter((request) => request.resourceType === "Document").at(-1);
+      const last = lastDocument(requests);
       return {
         url: originOf(shown) !== null ? shown : text(last?.url) || url,
         status: null,
@@ -209,7 +221,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     if (shown.startsWith(ERROR_PAGE)) {
       // The page sent the tab on (a refresh, a script, a form) and Chromium shows its own error page for the answer.
       // As after a failed load, the document it asked for is the address that matters, and nothing of the error page is the page's.
-      const last = requests.filter((request) => request.resourceType === "Document").at(-1);
+      const last = lastDocument(requests);
       const status = typeof last?.status === "number" ? last.status : null;
       return {
         url: text(last?.url) || url,

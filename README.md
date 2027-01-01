@@ -237,8 +237,8 @@ nothing is read:
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each
 page's text and links with one script of its own, the same for every page. In
-Chromium a second fixed script notes the address of each WebSocket a page
-opens, because agent-browser does not list those among a page's requests.
+Chromium a second fixed script notes the origin of each WebSocket a page or a
+frame opens, because agent-browser does not list those among a page's requests.
 
 **The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
 `https://example.com` does not cover `http://example.com`,
@@ -254,10 +254,10 @@ redirect, a frame, an image, a script's `fetch`, a WebSocket, a service worker.
 A granted name that resolves to a private address is refused too, unless
 `--allow-private-host` names it.
 
-A page's text is taken once the page has loaded and the browser has asked for
-nothing new for half a second (three seconds at most for a page that keeps
-asking). What a page asks for as it loads, or right after, is part of the
-result every time.
+A page's text is taken once the page has loaded and the browser has asked the
+proxy for nothing new for half a second; a page that keeps asking is read
+anyway after a few seconds. What a page asks for as it loads, or right after,
+is then part of the result.
 
 **The outcome.** Every result carries `outcome` and `source`, the address it is about:
 
@@ -280,8 +280,8 @@ requests, and a page was read before they were sent. `--headed` shows the window
 
 **What it does not do.** It does not sign in, fill forms, click, download or
 upload. A service worker's requests are held to the grant like any other, but a
-refused one may be missing from `refused`. A request a page makes after its
-text was taken is refused like any other and is not in that result. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched
+refused one may be missing from `refused`. A request a page makes later than
+that half second is refused like any other and may be missing from the result. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched
 off, and the browser's own DNS lookups are not filtered. Another program on the
 same machine can use the proxy port while the server runs, and reaches only the
 granted origins through it. Page text is untrusted: the tool returns it as data,

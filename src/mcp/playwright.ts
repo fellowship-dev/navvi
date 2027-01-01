@@ -73,6 +73,8 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   const documents: string[] = [];
   /** The request with which the page sent the tab on, after the one that opened it: a refresh, a script, a form. */
   let sentOn: Request | undefined;
+  /** The document the tab was showing when the page sent it on. */
+  let sentFrom: string | undefined;
   let onSentOn: () => void = () => undefined;
   page.on("request", (request) => {
     requests.push(request.url());
@@ -80,6 +82,7 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
       // A redirect continues the navigation before it; anything else after the first document is a new one.
       if (documents.length > 0 && request.redirectedFrom() === null) {
         sentOn = request;
+        sentFrom = documents.at(-1);
         onSentOn();
       }
       lastDocument = request.url();
@@ -95,6 +98,7 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     const opened = await openWithRetry(async () => {
       documents.length = 0;
       sentOn = undefined;
+      sentFrom = undefined;
       const left = new Promise<null>((done) => (onSentOn = () => done(null)));
       // A page that sends the tab on while it loads never finishes loading: the read goes on with where it was sent.
       const loading = page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
@@ -106,13 +110,15 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     if (opened.failure !== undefined) return failed(opened.failure);
     let content: PageContent | undefined;
     let failure = "";
+    /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
+    let sentOnAnswer: Opened["response"] = null;
     for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
       // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
       await options.quiet();
       if (sentOn !== undefined) {
         // The page sent the tab on: the answer to that request says where the tab is, so it is waited for, within a limit.
-        const answered = sentOn.response().catch(() => null);
-        await Promise.race([answered, new Promise((done) => setTimeout(done, SENT_ON_TIMEOUT_MS))]);
+        const answer = await Promise.race([sentOn.response().catch(() => null), new Promise<null>((done) => setTimeout(() => done(null), SENT_ON_TIMEOUT_MS))]);
+        sentOnAnswer = answer === null ? null : { url: answer.url(), status: answer.status() };
         await options.quiet();
       }
       let timer: NodeJS.Timeout | undefined;
@@ -123,7 +129,12 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
         const late = new Promise<never>((_, expired) => {
           timer = setTimeout(() => expired(new Error("the tab was between two documents and showed neither")), CAPTURE_TIMEOUT_MS);
         });
-        content = parsePageContent(await Promise.race([answer, late]));
+        const taken = parsePageContent(await Promise.race([answer, late]));
+        // The tab was sent on and still shows the page that sent it: it is between two documents, and the text is the old one's.
+        if (sentOn !== undefined && sentFrom !== undefined && withoutFragment(sentOn.url()) !== withoutFragment(sentFrom) && withoutFragment(taken.url) === withoutFragment(sentFrom)) {
+          throw new Error("the page sent the tab to another address, and the tab has not arrived there");
+        }
+        content = taken;
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.
         failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
@@ -137,10 +148,12 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     // The status is the one of the document that was read: the response is for its address, and the tab was
     // sent there once. A page that loaded itself again has a second document at that address; its status is not known.
     const loads = documents.filter((document) => withoutFragment(document) === withoutFragment(shown)).length;
-    const answered = opened.response !== null && withoutFragment(opened.response.url) === withoutFragment(shown) && loads === 1;
+    // After the page sent the tab on, the response that counts is the one to that request.
+    const response = sentOnAnswer ?? opened.response;
+    const answered = response !== null && withoutFragment(response.url) === withoutFragment(shown) && loads === 1;
     return {
       url: originOf(shown) !== null ? shown : (lastDocument ?? url),
-      status: answered ? opened.response!.status : null,
+      status: answered ? response.status : null,
       title: content.title,
       text: content.text,
       textCut: content.textCut,
