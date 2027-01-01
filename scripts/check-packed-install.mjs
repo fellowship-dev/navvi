@@ -1,5 +1,6 @@
 // Installs the packed package the way the README says, with no lockfile and
-// today's registry, then follows the README's first run with each browser.
+// today's registry, then follows the README's first run with each browser and
+// reads a page through the installed `navvi mcp`.
 // The lockfile hides dependency skew from every other check in this repository.
 //   node scripts/check-packed-install.mjs [path/to/navvi.tgz]
 // Needs `npm run build` first and the network: npm's registry and both browser
@@ -97,6 +98,57 @@ async function firstRun(browser, flags, urls) {
   say(`${label}: the first crawl read ${requested.size} pages and parked ${questions.length} questions (exit 3)`);
 }
 
+/**
+ * The installed `navvi mcp`, spoken to the way an MCP client does: one JSON
+ * message per line over stdio. It must list one tool and read a page with it.
+ */
+async function mcpRun(browser, flags, url) {
+  const label = flags.length ? `${browser} (${flags.join(" ")})` : `${browser} (default)`;
+  const child = spawn("navvi", ["mcp", "--allow-origin", new URL(url).origin, "--allow-private-host", "127.0.0.1", ...flags], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (chunk) => (stderr += chunk));
+  const waiting = new Map();
+  let buffer = "";
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+      const line = buffer.slice(0, end).trim();
+      buffer = buffer.slice(end + 1);
+      if (!line) continue;
+      const message = JSON.parse(line);
+      waiting.get(message.id)?.(message);
+    }
+  });
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  let nextId = 0;
+  const ask = (method, params) =>
+    new Promise((done, failed) => {
+      const id = ++nextId;
+      const timer = setTimeout(() => failed(new Error(`${label}: navvi mcp did not answer ${method} in 120 s\n${stderr}`)), 120_000);
+      waiting.set(id, (message) => {
+        clearTimeout(timer);
+        if (message.error) failed(new Error(`${label}: navvi mcp answered ${method} with ${JSON.stringify(message.error)}\n${stderr}`));
+        else done(message.result);
+      });
+      send({ id, method, params });
+    });
+  try {
+    await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "check-packed-install", version: "0" } });
+    send({ method: "notifications/initialized" });
+    const names = (await ask("tools/list", {})).tools.map((tool) => tool.name);
+    if (names.join() !== "navigate") throw new Error(`${label}: navvi mcp lists ${JSON.stringify(names)}, expected only navigate`);
+    const page = (await ask("tools/call", { name: "navigate", arguments: { operation: "read", url } })).structuredContent;
+    if (page?.outcome !== "complete" || page.title !== "Red Mug" || !page.text.includes("$12.00")) throw new Error(`${label}: navvi mcp did not read the page: ${JSON.stringify(page)}\n${stderr}`);
+    say(`${label}: navvi mcp lists one tool, navigate, and read "${page.title}" as ${page.outcome} with ${page.driver}`);
+  } finally {
+    const ended = new Promise((done) => child.once("close", done));
+    child.stdin.end();
+    const timer = setTimeout(() => child.kill("SIGKILL"), 20_000);
+    await ended;
+    clearTimeout(timer);
+  }
+}
+
 let failure = null;
 try {
   let tarball = process.argv[2] && resolve(process.argv[2]);
@@ -123,7 +175,9 @@ try {
   await new Promise((ready) => server.listen(0, "127.0.0.1", ready));
   const urls = Object.keys(PAGES).map((path) => `http://127.0.0.1:${server.address().port}${path}`);
   await firstRun("chromium", ["--browser", "chromium"], urls);
+  await mcpRun("chromium", ["--browser", "chromium"], urls[0]);
   await firstRun("camoufox", [], urls);
+  await mcpRun("camoufox", [], urls[0]);
 } catch (error) {
   failure = String(error?.stack ?? error);
 } finally {

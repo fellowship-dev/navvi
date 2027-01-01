@@ -1,0 +1,202 @@
+import { isUsableResponse } from "../browser/network-capture.js";
+import type { BrowserName } from "../input/schema.js";
+import { DriverError, type PageCapture, type PageDriver } from "./driver.js";
+import { isGranted, originOf, type Grant } from "./grant.js";
+
+/**
+ * What one `navigate` call ended as. There is no fifth word and no result
+ * without one.
+ *
+ * - `complete`: the page loaded with a success status, has visible text, and
+ *   nothing it asked for was refused or cut.
+ * - `partial`: the page loaded, but the capture is not the whole page: it has
+ *   no visible text, some of what it asked for is outside the grant, or the
+ *   text or the links were cut at the limit. `reason` says which.
+ * - `denied`: the grant refused the request before the browser was asked, or a
+ *   redirect left the grant. Nothing was sent to the refused origin.
+ * - `blocked`: the browser could not read the page: it did not load, it
+ *   answered with an error status, or the browser could not start.
+ */
+export const OUTCOMES = ["complete", "partial", "denied", "blocked"] as const;
+export type Outcome = (typeof OUTCOMES)[number];
+
+export const OPERATIONS = ["read", "follow", "close"] as const;
+export type Operation = (typeof OPERATIONS)[number];
+
+export interface NavigateRequest {
+  operation: Operation;
+  url?: string | undefined;
+  ref?: string | undefined;
+}
+
+export interface LinkRecord {
+  /** Names this link in the observation it came from; `follow` takes it. */
+  ref: string;
+  text: string;
+  url: string;
+  /** False when the link leaves the grant: following it is denied. */
+  granted: boolean;
+}
+
+export interface NavigateResult {
+  outcome: Outcome;
+  /** The address this result is about: the one asked for, or the link's. */
+  source: string;
+  /** Why the outcome is not `complete`; absent when it is. */
+  reason?: string;
+  /** The address of the page that was read, when a redirect inside the grant moved it. */
+  url?: string;
+  status?: number;
+  title?: string;
+  text?: string;
+  links?: LinkRecord[];
+  /** Origins the page asked for that the grant refused. */
+  refused?: string[];
+  /** The origins this server may reach. Given with every refusal. */
+  granted?: string[];
+  browser?: BrowserName;
+  driver?: PageDriver["name"];
+}
+
+export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200 } as const;
+
+const ABOUT_BLANK = "about:blank";
+
+export interface NavigatorOptions {
+  grant: Grant;
+  /** Starts the browser. Called on the first read, and again after `close`. */
+  start: () => Promise<PageDriver>;
+}
+
+/**
+ * The policy between the tool and the browser. It refuses what the grant does
+ * not cover before a driver is asked, names links so a caller can follow one
+ * without writing a selector, and turns a capture into one of four outcomes.
+ * One page at a time: calls are queued.
+ */
+export class Navigator {
+  private driver: PageDriver | undefined;
+  private observation = 0;
+  private links = new Map<string, string>();
+  private current: string = ABOUT_BLANK;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(private readonly options: NavigatorOptions) {}
+
+  navigate(request: NavigateRequest): Promise<NavigateResult> {
+    const next = this.queue.then(() => this.handle(request));
+    this.queue = next.catch(() => undefined);
+    return next;
+  }
+
+  /** Ends the browser; the next read starts a new one. */
+  async close(): Promise<void> {
+    const driver = this.driver;
+    this.driver = undefined;
+    this.links.clear();
+    this.current = ABOUT_BLANK;
+    if (driver) await driver.close();
+  }
+
+  private async handle(request: NavigateRequest): Promise<NavigateResult> {
+    if (request.operation === "close") {
+      const source = this.current;
+      await this.close();
+      return { outcome: "complete", source };
+    }
+    if (request.operation === "follow") {
+      const target = request.ref === undefined ? undefined : this.links.get(request.ref);
+      if (target === undefined) {
+        return { outcome: "denied", source: this.current, reason: `${request.ref === undefined ? "follow needs a ref" : `"${request.ref}" is not a link of the page last read`}; read the page again and use a ref from that result` };
+      }
+      return this.read(target);
+    }
+    if (request.url === undefined) return { outcome: "denied", source: this.current, reason: "read needs a url" };
+    return this.read(request.url);
+  }
+
+  private denied(source: string, reason: string): NavigateResult {
+    return { outcome: "denied", source, reason, granted: [...this.options.grant.origins] };
+  }
+
+  private async read(raw: string): Promise<NavigateResult> {
+    const { grant } = this.options;
+    let requested: URL;
+    try {
+      requested = new URL(raw);
+    } catch {
+      return this.denied(raw, "not a URL");
+    }
+    const source = requested.href;
+    if (requested.protocol !== "http:" && requested.protocol !== "https:") return this.denied(source, "only http and https addresses can be read");
+    if (requested.username || requested.password) return this.denied(`${requested.origin}${requested.pathname}`, "the address carries a user name or a password");
+    if (!isGranted(grant, source)) return this.denied(source, `${requested.origin} is not a granted origin`);
+
+    let capture: PageCapture;
+    let driver: PageDriver;
+    try {
+      driver = this.driver ??= await this.options.start();
+      capture = await driver.read(source);
+    } catch (error) {
+      // A driver that threw is in an unknown state: end it, and let the next read start a clean one.
+      await this.close().catch(() => undefined);
+      const said = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
+      return { outcome: "blocked", source, reason: error instanceof DriverError ? said : `the browser failed: ${said}` };
+    }
+    const by = { browser: driver.browser, driver: driver.name };
+    // A new page was asked for: the links of the one before are no longer on screen.
+    this.links.clear();
+    this.current = source;
+
+    // Checked before anything from the capture is used: the gateway gave the browser nothing from this origin.
+    if (!isGranted(grant, capture.url)) {
+      return { ...this.denied(source, `the page redirected to ${originOf(capture.url) ?? "an address that is not http or https"}, which is not a granted origin`), ...by };
+    }
+    const moved = capture.url === source ? {} : { url: capture.url };
+    if (capture.failure !== undefined) return { outcome: "blocked", source, ...moved, reason: `the page did not load: ${capture.failure}`, ...by };
+    // The repository's one rule for "did this answer at all" (an error status is not an answer).
+    if (capture.status !== null && !isUsableResponse({ url: capture.url, status: capture.status, body: undefined })) return { outcome: "blocked", source, ...moved, status: capture.status, reason: `the page answered with status ${capture.status}`, ...by };
+
+    this.observation += 1;
+    const links: LinkRecord[] = [];
+    let linksCut = false;
+    for (const link of capture.links) {
+      if (originOf(link.url) === null) continue;
+      if (links.length >= LIMITS.links) {
+        linksCut = true;
+        break;
+      }
+      const ref = `p${this.observation}-l${links.length + 1}`;
+      this.links.set(ref, link.url);
+      links.push({ ref, text: link.text.replace(/\s+/g, " ").trim().slice(0, LIMITS.linkTextChars), url: link.url, granted: isGranted(grant, link.url) });
+    }
+    const text = capture.text.trim();
+    const textCut = text.length > LIMITS.textChars;
+    // A WebSocket is held to the origin it would reach over http.
+    const asked = capture.requests.map((url) => url.replace(/^ws(s?):/i, "http$1:"));
+    const refused = [...new Set(asked.flatMap((url) => {
+      const origin = originOf(url);
+      return origin === null || grant.origins.includes(origin) ? [] : [origin];
+    }))];
+
+    const reasons: string[] = [];
+    if (text === "") reasons.push("the page has no visible text");
+    if (refused.length > 0) reasons.push(`the page asked for ${refused.length === 1 ? "an origin" : "origins"} outside the grant, which ${refused.length === 1 ? "was" : "were"} refused`);
+    if (textCut) reasons.push(`the text was cut at ${LIMITS.textChars} characters`);
+    if (linksCut) reasons.push(`the links were cut at ${LIMITS.links}`);
+    if (capture.status === null) reasons.push("the browser did not report the page's status");
+
+    return {
+      outcome: reasons.length === 0 ? "complete" : "partial",
+      source,
+      ...moved,
+      ...(reasons.length > 0 ? { reason: reasons.join("; ") } : {}),
+      ...(capture.status !== null ? { status: capture.status } : {}),
+      title: capture.title,
+      text: textCut ? text.slice(0, LIMITS.textChars) : text,
+      links,
+      ...(refused.length > 0 ? { refused, granted: [...grant.origins] } : {}),
+      ...by,
+    };
+  }
+}

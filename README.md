@@ -200,6 +200,76 @@ instead of writing Playwright, the one command, how to answer questions itself
 with no key (`--decider agent`, over stdio or with `--agent-mode file` and
 `--resume`), and what each exit code means. [`llms.txt`](llms.txt) indexes the rest.
 
+## MCP server
+
+`navvi mcp` is an MCP server over stdio for an agent that needs to read web
+pages. It has one tool, and it reaches only the origins you start it with.
+
+```bash
+npm install -g navvi
+npx camoufox-js@0.12.0 fetch
+navvi mcp --allow-origin https://example.com
+```
+
+In an MCP client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "navvi": {
+      "command": "navvi",
+      "args": ["mcp", "--allow-origin", "https://example.com", "--allow-origin", "https://docs.example.com"]
+    }
+  }
+}
+```
+
+**The tool.** `navigate` takes an `operation` and nothing that can carry code:
+
+| `operation` | Input | Result |
+|---|---|---|
+| `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
+| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
+| `close` | | Ends the browser. The next `read` starts a new one. |
+
+There is no tool that runs a script, evaluates JavaScript, takes a shell command
+or takes a selector, and no tool the client does not see.
+
+**The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
+`https://example.com` does not cover `http://example.com`,
+`https://www.example.com` or `https://example.com:8443`. Repeat the flag for
+more origins. There is no pattern and no default: without an origin the server
+does not start. A local or private origin also needs
+`--allow-private-host <host>`, for example
+`--allow-origin http://127.0.0.1:3000 --allow-private-host 127.0.0.1`.
+
+The browser's only route is a proxy inside the server. A request to any other
+origin is answered there and never sent: an address you ask for, a link, a
+redirect, a frame, an image, a script's `fetch`, a WebSocket, a service worker.
+A granted name that resolves to a private address is refused too.
+
+**The outcome.** Every result carries `outcome` and `source`, the address it is about:
+
+| `outcome` | Meaning |
+|---|---|
+| `complete` | The page loaded with a success status, has visible text, and nothing it asked for was refused or cut. |
+| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant, or the text (20,000 characters) or the links (200) were cut. `reason` says which, and `refused` lists the origins. |
+| `denied` | The address, the link or a redirect is outside the grant. Nothing was sent there. `granted` lists what is allowed. |
+| `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. |
+
+**The browser.** Camoufox by default, Chromium with `--browser chromium` or
+`NAVVI_BROWSER=chromium`, downloaded with the same commands as in
+[Install](#install). Chromium is driven by
+[agent-browser](https://github.com/vercel-labs/agent-browser); agent-browser does
+not drive Camoufox, so Playwright reads the page there. `--headed` shows the window.
+
+**What it does not do.** It does not sign in, fill forms, click, download or
+upload. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched
+off, and the browser's own DNS lookups are not filtered. Another program on the
+same machine can use the proxy port while the server runs, and reaches only the
+granted origins through it. Page text is untrusted: the tool returns it as data,
+and what your agent does with it is your agent's policy.
+
 ## Choosers
 
 Navvi asks two kinds of question. The **decider** answers the picks (which
@@ -268,6 +338,7 @@ Apify or any server and logins replay unattended, no gpg needed. See
 
 ## More
 
+- [MCP server](#mcp-server) — `navvi mcp`, one `navigate` tool held to the origins you grant.
 - [Running on Apify](docs/apify.md) — the actor, residential proxies, pay-per-event.
 - [`navvi spec` and `navvi heuristics`](SKILL.md#two-commands-that-read-no-page) — the
   brief as a spec with its open questions, and the rules that decide what a model is asked.

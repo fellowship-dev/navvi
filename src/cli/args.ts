@@ -14,7 +14,7 @@ export const NOTIFY_CHANNELS = ["console", "telegram"] as const;
  * and default one — `navvi "<prompt>" <url...>` — so every existing invocation
  * keeps parsing exactly as it did.
  */
-export const COMMANDS = ["run", "spec", "heuristics", "make", "secrets"] as const;
+export const COMMANDS = ["run", "spec", "heuristics", "make", "secrets", "mcp"] as const;
 export type Command = (typeof COMMANDS)[number];
 const SUBCOMMANDS: readonly string[] = ["spec", "heuristics", "make"];
 
@@ -30,6 +30,14 @@ export interface SecretsArgs {
   passphraseEnv: string;
   /** `list --in <file>`: a bundle in a file instead of NAVVI_SECRETS. */
   bundleIn: string | undefined;
+}
+
+/** `navvi mcp`: the origins the server may reach, and the browser it reads them with. */
+export interface McpArgs {
+  allowOrigins: string[];
+  allowPrivateHosts: string[];
+  browser: BrowserName | undefined;
+  headed: boolean;
 }
 
 export interface CliArgs {
@@ -125,6 +133,8 @@ export interface CliArgs {
   version: boolean;
   /** U15: set only under `navvi secrets`. */
   secretsCommand?: SecretsArgs | undefined;
+  /** Set only under `navvi mcp`. */
+  mcpCommand?: McpArgs | undefined;
 }
 
 export type ParseResult = { ok: true; args: CliArgs } | { ok: false; error: string };
@@ -260,6 +270,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     // Only the very first token selects a command, so a prompt is never eaten by one.
     let start = 0;
     if (argv[0] === "secrets") return { ok: true, args: parseSecretsArgs(argv.slice(1), args) };
+    if (argv[0] === "mcp") return { ok: true, args: parseMcpArgs(argv.slice(1), args) };
     if (argv.length > 0 && SUBCOMMANDS.includes(argv[0]!)) {
       args.command = argv[0] as Command;
       start = 1;
@@ -368,6 +379,44 @@ function parseSecretsArgs(argv: readonly string[], args: CliArgs): CliArgs {
   if (!nameUsed) throw new Error(`--name ${name} has no --from after it`);
   if (out.verb === "seal" && out.sources.length === 0 && !args.help) throw new Error("navvi secrets seal needs at least one --from");
   args.secretsCommand = out;
+  return args;
+}
+
+/**
+ * `navvi mcp` has its own small grammar, like `navvi secrets`: the grant and
+ * the browser, nothing else. It takes no prompt, no URL and no run flag, so a
+ * flag that means something to a crawl cannot be mistaken for part of a grant.
+ */
+function parseMcpArgs(argv: readonly string[], args: CliArgs): CliArgs {
+  args.command = "mcp";
+  const out: McpArgs = { allowOrigins: [], allowPrivateHosts: [], browser: undefined, headed: false };
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    const eq = token.startsWith("--") ? token.indexOf("=") : -1;
+    const flag = eq >= 0 ? token.slice(0, eq) : token;
+    if (flag === "--help" || flag === "--headed") {
+      if (eq >= 0) throw new Error(`${flag} takes no value`);
+      if (flag === "--help") args.help = true;
+      else out.headed = true;
+      continue;
+    }
+    if (!["--allow-origin", "--allow-private-host", "--browser"].includes(flag)) {
+      throw new Error(token.startsWith("--") ? `navvi mcp does not take ${flag}` : `navvi mcp: unexpected "${token}"; origins are given with --allow-origin`);
+    }
+    let value: string;
+    if (eq >= 0) {
+      value = token.slice(eq + 1);
+    } else {
+      const next = argv[i + 1];
+      if (next === undefined) throw new Error(`${flag} needs a value`);
+      value = next;
+      i += 1;
+    }
+    if (flag === "--allow-origin") out.allowOrigins.push(...list(value));
+    else if (flag === "--allow-private-host") out.allowPrivateHosts.push(...list(value));
+    else out.browser = oneOf(flag, value, BROWSERS);
+  }
+  args.mcpCommand = out;
   return args;
 }
 
@@ -497,6 +546,7 @@ export function usage(): string {
        navvi heuristics [<id>] [--json]
        navvi secrets seal --name <n> --from gopass:<entry>|env:<VAR>|file:<json> ... [--out <file>]
        navvi secrets list [--in <file>]
+       navvi mcp --allow-origin <origin> ... [--browser camoufox|chromium]
 
 Compile it once so you never drive it again. Prompt in, JSON out; the second
 run replays the compiled scraper with zero model calls and heals drift.
@@ -528,6 +578,12 @@ Commands
                             <n>_username and its totp: line as totp:<n>. file:<json> without
                             --name seals every key. Prints the bundle only (--out writes it, 0600).
   secrets list              The names in NAVVI_SECRETS (or --in <file>); never a value. See docs/secrets.md.
+  mcp                       An MCP server over stdio with one tool, navigate: read a page (title, visible
+                            text, links), follow a link by its ref, close. It reaches only the origins
+                            given with --allow-origin (exact scheme, host and port; repeatable; there is
+                            no default), and every result says complete, partial, denied or blocked.
+                            --allow-private-host <host> is needed for a local or private origin.
+                            --browser and --headed as below. Takes no other flag.
 
 Input
   <prompt>                  What to extract or do, in plain words. Optional when --mode and --fields are given.

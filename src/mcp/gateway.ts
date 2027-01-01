@@ -1,0 +1,163 @@
+import http from "node:http";
+import net from "node:net";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { defaultResolver, type HostResolver } from "../browser/policy.js";
+import { isIpLiteral, isPrivateAddress } from "../input/schema.js";
+import { endpointOf, originOf, type Grant } from "./grant.js";
+
+/**
+ * The one way out for the browser a `navvi mcp` server drives. It is an HTTP
+ * proxy on a loopback port, and the browser is started with it as its only
+ * route, loopback included. Every request the browser makes arrives here
+ * first: a page, a redirect hop, a frame, an image, a script's `fetch`, a
+ * service worker, a WebSocket, the browser's own background calls. A request
+ * to an origin outside the grant is answered here with an empty 403, so no
+ * connection to that origin is ever opened.
+ *
+ * A granted name is resolved here, once per connection, and the connection
+ * goes to the address that was checked. A name that resolves to a private or
+ * local address is refused unless its host is in `allowPrivateHosts`.
+ *
+ * What it does not cover is listed in the README: traffic that is not HTTP
+ * (the drivers switch WebRTC off) and the browser's own DNS lookups.
+ */
+export interface Gateway {
+  /** The proxy URL the browser is started with. */
+  readonly url: string;
+  close(): Promise<void>;
+}
+
+/**
+ * A page only this gateway serves. A browser that shows it is sending its
+ * requests here; a browser that is not reports a name that does not resolve.
+ */
+export const CANARY_URL = "http://navvi-gateway.invalid/ready";
+export const CANARY_TITLE = "navvi gateway ready";
+const CANARY_PAGE = `<!doctype html><title>${CANARY_TITLE}</title><p>${CANARY_TITLE}</p>`;
+
+const UPSTREAM_TIMEOUT_MS = 30_000;
+/** Headers that are about the hop to this proxy, not about the request. */
+const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
+
+type Verdict = { ok: true; address: string } | { ok: false; status: 403 | 502 };
+
+export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver): Promise<Gateway> {
+  const origins = new Set(grant.origins);
+  const endpoints = new Set(grant.origins.map(endpointOf));
+  const sockets = new Set<Duplex>();
+
+  /** The address to connect to for a granted host, checked at the moment of connecting. */
+  async function addressFor(host: string): Promise<Verdict> {
+    if (isIpLiteral(host)) return { ok: true, address: host.replace(/^\[|\]$/g, "") };
+    let addresses: string[];
+    try {
+      addresses = await resolve(host.replace(/\.$/, ""));
+    } catch {
+      return { ok: false, status: 502 };
+    }
+    const first = addresses[0];
+    if (first === undefined) return { ok: false, status: 502 };
+    if (!grant.allowPrivateHosts.includes(host) && addresses.some(isPrivateAddress)) return { ok: false, status: 403 };
+    return { ok: true, address: first };
+  }
+
+  const server = http.createServer((req, res) => {
+    const refuse = (status: number) => {
+      res.writeHead(status, { "content-length": "0", connection: "close" }).end();
+    };
+    void (async () => {
+      let url: URL;
+      try {
+        url = new URL(req.url ?? "");
+      } catch {
+        // Not a proxy request: someone asked this port for a path.
+        return refuse(400);
+      }
+      if (url.href === CANARY_URL && req.method === "GET") {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": String(Buffer.byteLength(CANARY_PAGE)), "cache-control": "no-store" }).end(CANARY_PAGE);
+        return;
+      }
+      const origin = originOf(url.href);
+      // Only plain http arrives in this form; https arrives as CONNECT.
+      if (url.protocol !== "http:" || origin === null || !origins.has(origin)) return refuse(403);
+      const verdict = await addressFor(url.hostname);
+      if (!verdict.ok) return refuse(verdict.status);
+      const headers: http.OutgoingHttpHeaders = {};
+      for (const [name, value] of Object.entries(req.headers)) {
+        if (value !== undefined && !HOP_HEADERS.has(name)) headers[name] = value;
+      }
+      headers.host = url.host;
+      const upstream = http.request({ host: verdict.address, port: url.port || 80, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false, timeout: UPSTREAM_TIMEOUT_MS });
+      upstream.on("response", (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.statusMessage, answer.rawHeaders);
+        answer.pipe(res);
+      });
+      upstream.on("timeout", () => upstream.destroy(new Error("upstream timeout")));
+      upstream.on("error", () => {
+        if (res.headersSent) res.destroy();
+        else refuse(502);
+      });
+      req.pipe(upstream);
+    })().catch(() => {
+      if (!res.headersSent) refuse(502);
+    });
+  });
+
+  server.on("connect", (req: http.IncomingMessage, client: Duplex, head: Buffer) => {
+    const refuse = (status: number, text: string) => {
+      client.end(`HTTP/1.1 ${status} ${text}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);
+    };
+    client.on("error", () => client.destroy());
+    void (async () => {
+      let target: URL;
+      try {
+        target = new URL(`http://${req.url ?? ""}`);
+      } catch {
+        return refuse(400, "Bad Request");
+      }
+      const port = target.port || "80";
+      if (!endpoints.has(`${target.hostname}:${port}`)) return refuse(403, "Forbidden");
+      const verdict = await addressFor(target.hostname);
+      if (!verdict.ok) return refuse(verdict.status, verdict.status === 403 ? "Forbidden" : "Bad Gateway");
+      const upstream = net.connect({ host: verdict.address, port: Number(port), timeout: UPSTREAM_TIMEOUT_MS });
+      sockets.add(upstream);
+      upstream.on("close", () => sockets.delete(upstream));
+      let established = false;
+      upstream.once("connect", () => {
+        established = true;
+        upstream.setTimeout(0);
+        client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head.length > 0) upstream.write(head);
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+      upstream.on("timeout", () => upstream.destroy(new Error("upstream timeout")));
+      upstream.on("error", () => {
+        if (established) client.destroy();
+        else refuse(502, "Bad Gateway");
+      });
+      client.on("close", () => upstream.destroy());
+    })().catch(() => refuse(502, "Bad Gateway"));
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  await new Promise<void>((ready, failed) => {
+    server.once("error", failed);
+    server.listen(0, "127.0.0.1", ready);
+  });
+  const { port } = server.address() as AddressInfo;
+
+  return {
+    url: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((done) => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => done());
+      }),
+  };
+}

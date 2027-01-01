@@ -2,6 +2,7 @@
 
 The `test` job in `.github/workflows/ci.yml` is the current TypeScript compiler suite, not the archived v2 implementation. It installs dependencies, checks actor image pins, installs Chromium, typechecks, runs `npm test`, then builds the package and copies browser assets.
 
+- `tests/mcp.test.ts` starts `navvi mcp` and talks to it with a real MCP client. It asserts the exact tool list, reads made-up pages served from the test file, follows a link, and asks for an origin that was not granted; a second local server stands for that origin and must receive no request, whether the request comes from the address, a link, a redirect, a frame, an image, a `fetch`, a WebSocket or a service worker. It runs with the browser `NAVVI_BROWSER` names, so the `test` job covers Chromium (agent-browser) and the `mcp` job runs it with both browsers on Linux and macOS. The same file tests the gateway and the outcome rules without a browser.
 - `NAVVI_BROWSER=chromium` selects the browser installed on the Linux runner; the local product defaults to Camoufox. It is configuration, not an API key.
 - GitHub Actions already sets `CI=true`. Postinstall uses that to skip downloading Camoufox. The redundant explicit `CI: "1"` was removed.
 - Offline tests use local fixture pages and recorded chooser answers. They exercise compile, navigation, replay, healing, cache, CLI, secrets and billing behavior; they do not measure live Jev or Haiku quality/latency.

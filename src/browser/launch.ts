@@ -17,6 +17,12 @@ export interface LaunchSpec {
   proxyUrl?: string | undefined;
   /** Explicit profile directory; wins over the domain and name. */
   userDataDir?: string | undefined;
+  /**
+   * Camoufox only: the proxy is the browser's single route. Requests to
+   * loopback go through it too (Firefox sends those direct by default) and
+   * WebRTC, which does not use an HTTP proxy, is off.
+   */
+  proxyOnly?: boolean | undefined;
 }
 
 export interface LaunchedBrowser {
@@ -42,16 +48,31 @@ export function profileDir(spec: LaunchSpec): string | undefined {
  * run uses it instead of the cache layout camoufox-js's own version expects;
  * `NAVVI_CAMOUFOX_PATH` does the same anywhere else.
  */
-async function camoufoxLaunchOptions(spec: { headed?: boolean | undefined; proxyUrl?: string | undefined }): Promise<LaunchOptions> {
+async function camoufoxLaunchOptions(spec: { headed?: boolean | undefined; proxyUrl?: string | undefined; proxyOnly?: boolean | undefined }): Promise<LaunchOptions> {
   const { launchOptions } = await import("camoufox-js");
   const executable = process.env.NAVVI_CAMOUFOX_PATH || process.env.APIFY_DEFAULT_BROWSER_PATH;
-  return (await launchOptions({
+  const options = (await launchOptions({
     headless: !spec.headed,
     proxy: spec.proxyUrl,
     geoip: false,
     ...(executable ? { executable_path: executable } : {}),
   })) as LaunchOptions;
+  if (spec.proxyOnly) options.firefoxUserPrefs = { ...options.firefoxUserPrefs, ...PROXY_ONLY_PREFS };
+  return options;
 }
+
+/**
+ * Firefox preferences that leave the proxy as the only route. Without the
+ * first one a page reaches `127.0.0.1` and `localhost` directly, past the proxy.
+ */
+export const PROXY_ONLY_PREFS = {
+  "network.proxy.allow_hijacking_localhost": true,
+  "network.proxy.no_proxies_on": "",
+  "network.proxy.failover_direct": false,
+  "media.peerconnection.enabled": false,
+  "network.dns.disablePrefetch": true,
+  "network.prefetch-next": false,
+} as const;
 
 /**
  * KTD4 / R43: one launch function for both browsers. Camoufox runs with
@@ -86,6 +107,11 @@ export async function launch(spec: LaunchSpec): Promise<LaunchedBrowser> {
   const context = await raw.newContext();
   await installSnapshot(context);
   return { browser: "chromium", context, raw, userAgentFamily: "chromium", close: () => raw.close() };
+}
+
+/** Where Playwright keeps the Chromium this package pins; the file may not exist yet. */
+export function chromiumExecutablePath(): string {
+  return chromium.executablePath();
 }
 
 /** The profile directory after `freshProfile` handling; undefined when the run has no profile. */
