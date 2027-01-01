@@ -22,15 +22,25 @@ import { endpointOf, originOf, type Grant } from "./grant.js";
  * What it does not cover is listed in the README: traffic that is not HTTP
  * (the drivers switch WebRTC off) and the browser's own DNS lookups.
  */
+export interface GatewayWatch {
+  /**
+   * Ends the watch and waits for every request it received to be decided.
+   * Resolves with the granted hosts the gateway refused to connect to: a name
+   * that resolved to a private address, or did not resolve. A request outside
+   * the grant is not in it, and neither is one that arrives after this call.
+   */
+  settle(): Promise<string[]>;
+}
+
 export interface Gateway {
   /** The proxy URL the browser is started with. */
   readonly url: string;
   /**
-   * The granted hosts this gateway refused to connect to since the last call:
-   * a name that resolved to a private address, or did not resolve. The list is
-   * emptied by the call. A request outside the grant is not in it.
+   * Starts watching for one read. A request that arrives while the watch is
+   * the current one belongs to it, however long its name takes to resolve.
+   * Starting a watch ends the one before it.
    */
-  takeUnreached(): string[];
+  watch(): GatewayWatch;
   close(): Promise<void>;
 }
 
@@ -52,24 +62,33 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
-  const unreached = new Set<string>();
+  let current: { hosts: Set<string>; pending: Set<Promise<Verdict>> } | undefined;
 
   /** The address to connect to for a granted host, checked at the moment of connecting. */
-  async function addressFor(host: string): Promise<Verdict> {
+  async function decide(host: string): Promise<Verdict> {
     if (isIpLiteral(host)) return { ok: true, address: host.replace(/^\[|\]$/g, "") };
     let addresses: string[];
     try {
       addresses = await resolve(host.replace(/\.$/, ""));
     } catch {
-      unreached.add(host);
       return { ok: false, status: 502 };
     }
     const first = addresses[0];
-    if (first === undefined || (!grant.allowPrivateHosts.includes(host) && addresses.some(isPrivateAddress))) {
-      unreached.add(host);
-      return { ok: false, status: first === undefined ? 502 : 403 };
-    }
+    if (first === undefined) return { ok: false, status: 502 };
+    if (!grant.allowPrivateHosts.includes(host) && addresses.some(isPrivateAddress)) return { ok: false, status: 403 };
     return { ok: true, address: first };
+  }
+
+  /** `decide`, with the decision recorded for the watch that was current when the request arrived. */
+  function addressFor(host: string): Promise<Verdict> {
+    const watch = current;
+    const decision = decide(host);
+    if (watch === undefined) return decision;
+    watch.pending.add(decision);
+    return decision.then((verdict) => {
+      if (!verdict.ok) watch.hosts.add(host);
+      return verdict;
+    });
   }
 
   const server = http.createServer((req, res) => {
@@ -164,10 +183,16 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
 
   return {
     url: `http://127.0.0.1:${port}`,
-    takeUnreached: () => {
-      const hosts = [...unreached];
-      unreached.clear();
-      return hosts;
+    watch: () => {
+      const watch = { hosts: new Set<string>(), pending: new Set<Promise<Verdict>>() };
+      current = watch;
+      return {
+        settle: async () => {
+          if (current === watch) current = undefined;
+          await Promise.allSettled([...watch.pending]);
+          return [...watch.hosts];
+        },
+      };
     },
     close: () =>
       new Promise<void>((done) => {

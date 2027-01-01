@@ -303,17 +303,58 @@ describe("the gateway", () => {
       },
       async close() {},
     };
-    const navigator = new Navigator({ grant, start: async () => driver, unreached: guarded.takeUnreached });
+    const navigator = new Navigator({ grant, start: async () => driver, watch: guarded.watch });
     const page = await navigator.navigate({ operation: "read", url: `${site.origin}/with-part` });
     expect(page).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
     expect(page.reason).toContain("resolves to a private address");
     // The refusal belonged to that read; the next page asked for nothing that was refused.
     expect(await navigator.navigate({ operation: "read", url: `${site.origin}/alone` })).toMatchObject({ outcome: "complete" });
-    // A refusal from before a read is not counted against it.
+    // A refusal from between two reads is not counted against the next.
     expect((await viaGateway(guarded, `${parts}/tides`)).status).toBe(403);
     expect(await navigator.navigate({ operation: "read", url: `${site.origin}/alone` })).toMatchObject({ outcome: "complete" });
     await guarded.close();
     expect(site.seen.length).toBe(before);
+  });
+});
+
+describe("a gateway decision that takes time", () => {
+  it("is counted for the read in which the request arrived, not the next", async () => {
+    const local = await listen(pages);
+    const port = new URL(local.origin).port;
+    const parts = `http://parts.example:${port}`;
+    const grant = parseGrant([local.origin, parts], ["127.0.0.1"]);
+    // The name takes a while to resolve: longer than the driver takes to hand back its capture.
+    let resolved = 0;
+    const slow = await startGateway(grant, async () => {
+      await settle(300);
+      resolved += 1;
+      return ["127.0.0.1"];
+    });
+    let part: Promise<{ status: number; body: string }> | undefined;
+    const driver: PageDriver = {
+      browser: "chromium",
+      name: "agent-browser",
+      async read(url) {
+        // The page asks for its part and the capture is taken before the gateway has decided.
+        if (url.endsWith("/with-part")) {
+          part = viaGateway(slow, `${parts}/tides`);
+          // Long enough for the request to reach the gateway, not for the name to resolve.
+          await settle(100);
+        }
+        return { url, status: 200, title: "T", text: "some text", links: [], requests: [url] };
+      },
+      async close() {},
+    };
+    const navigator = new Navigator({ grant, start: async () => driver, watch: slow.watch });
+    const first = await navigator.navigate({ operation: "read", url: `${local.origin}/with-part` });
+    // The result waited for the decision.
+    expect(resolved).toBe(1);
+    expect(first).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
+    expect(await navigator.navigate({ operation: "read", url: `${local.origin}/alone` })).toMatchObject({ outcome: "complete" });
+    expect((await part)!.status).toBe(403);
+    await slow.close();
+    await local.close();
+    expect(local.seen).toEqual([]);
   });
 });
 

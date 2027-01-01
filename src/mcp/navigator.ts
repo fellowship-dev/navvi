@@ -55,7 +55,7 @@ export interface NavigateResult {
   title?: string;
   text?: string;
   links?: LinkRecord[];
-  /** Origins the page asked for that the grant refused. */
+  /** Origins outside the grant that the page asked for. A granted host the gateway refused is named in `reason`. */
   refused?: string[];
   /** The origins this server may reach. Given with every refusal. */
   granted?: string[];
@@ -71,8 +71,8 @@ export interface NavigatorOptions {
   grant: Grant;
   /** Starts the browser. Called on the first read, and again after `close`. */
   start: () => Promise<PageDriver>;
-  /** The granted hosts the gateway could not connect to since it was last asked; see `Gateway.takeUnreached`. */
-  unreached?: () => string[];
+  /** Watches the gateway for one read; see `Gateway.watch`. Settling gives the granted hosts it refused to connect to. */
+  watch?: () => { settle(): Promise<string[]> };
 }
 
 /**
@@ -141,18 +141,20 @@ export class Navigator {
 
     let capture: PageCapture;
     let driver: PageDriver;
-    // What the gateway refused before this read is not about this page.
-    this.options.unreached?.();
+    // The gateway's decisions are counted for the read in which the request arrived.
+    const watch = this.options.watch?.();
     try {
       driver = this.driver ??= await this.options.start();
       capture = await driver.read(source);
     } catch (error) {
+      await watch?.settle().catch(() => undefined);
       // A driver that threw is in an unknown state: end it, and let the next read start a clean one.
       await this.close().catch(() => undefined);
       const said = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
       return { outcome: "blocked", source, reason: error instanceof DriverError ? said : `the browser failed: ${said}` };
     }
-    const unreached = this.options.unreached?.() ?? [];
+    // Waits for every request the gateway received during the read to be decided.
+    const unreached = (await watch?.settle()) ?? [];
     const by = { browser: driver.browser, driver: driver.name };
     // A new page was asked for: the links of the one before are no longer on screen.
     this.links.clear();
