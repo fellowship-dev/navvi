@@ -53,12 +53,14 @@ export const CANARY_TITLE = "navvi gateway ready";
 const CANARY_PAGE = `<!doctype html><title>${CANARY_TITLE}</title><p>${CANARY_TITLE}</p>`;
 
 const UPSTREAM_TIMEOUT_MS = 30_000;
+/** How long a name may take to resolve. A lookup the system never answers must not hold a read. */
+export const RESOLVE_TIMEOUT_MS = 10_000;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
 type Verdict = { ok: true; address: string } | { ok: false; status: 403 | 502 };
 
-export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver): Promise<Gateway> {
+export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, resolveTimeoutMs: number = RESOLVE_TIMEOUT_MS): Promise<Gateway> {
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
@@ -68,10 +70,19 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   async function decide(host: string): Promise<Verdict> {
     if (isIpLiteral(host)) return { ok: true, address: host.replace(/^\[|\]$/g, "") };
     let addresses: string[];
+    let timer: NodeJS.Timeout | undefined;
     try {
-      addresses = await resolve(host.replace(/\.$/, ""));
+      // Whichever comes first decides. An answer that comes after the time is up is not used: nothing is connected for it.
+      const late = new Promise<never>((_, expired) => {
+        timer = setTimeout(() => expired(new Error("the name took too long to resolve")), resolveTimeoutMs);
+      });
+      const lookup = resolve(host.replace(/\.$/, ""));
+      lookup.catch(() => undefined);
+      addresses = await Promise.race([lookup, late]);
     } catch {
       return { ok: false, status: 502 };
+    } finally {
+      clearTimeout(timer);
     }
     const first = addresses[0];
     if (first === undefined) return { ok: false, status: 502 };

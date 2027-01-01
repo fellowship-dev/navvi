@@ -43,6 +43,8 @@ const CHROMIUM_ARGS = [
 ];
 
 const COMMAND_TIMEOUT_MS = 60_000;
+/** The statuses a browser follows to another address. */
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 /** agent-browser closes an idle browser by itself, so one that outlives its server does not stay. */
 const IDLE_TIMEOUT = "5m";
 
@@ -164,11 +166,12 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     const requests = await recorded();
     const shown = originOf(content.url) !== null ? content.url : text(record((await one(["get", "url"])).data).url);
     // The status is the one of the document that was read. agent-browser does not say which frame a request
-    // belongs to, so the page's own document is the first one that was not a redirect: a frame's comes later.
+    // belongs to, so the page's own document is the first one that was not a redirect (a status that makes a
+    // browser go elsewhere; a 300 or a 304 does not): a frame's comes later.
     // When that is not the address that was read (the page changed it without loading), or a second document
     // was asked for at that address, the status is not known.
     const documents = requests.filter((request) => request.resourceType === "Document");
-    const landed = documents.find((request) => typeof request.status !== "number" || request.status < 300 || request.status > 399);
+    const landed = documents.find((request) => typeof request.status !== "number" || !REDIRECTS.has(request.status));
     const isRead = (request: Record<string, unknown>) => withoutFragment(text(request.url)) === withoutFragment(shown);
     const document = landed !== undefined && isRead(landed) && documents.filter(isRead).length === 1 ? landed : undefined;
     return {

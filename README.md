@@ -255,7 +255,7 @@ A granted name that resolves to a private address is refused too, unless
 | `outcome` | Meaning |
 |---|---|
 | `complete` | The page loaded with a status below 400, has visible text, nothing was cut, and no request the page or its frames made while it was read was refused. `close` also answers `complete`. |
-| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
+| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve within ten seconds, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
 | `denied` | The address, the link or a redirect is outside the grant. Nothing was sent there. `granted` lists what is allowed. A `ref` that is not a link of the page last read is `denied` too. |
 | `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. |
 

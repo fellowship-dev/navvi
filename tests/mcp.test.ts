@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { main } from "../bin/cli.js";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
-import { CANARY_TITLE, CANARY_URL, startGateway, type Gateway } from "../src/mcp/gateway.js";
+import { CANARY_TITLE, CANARY_URL, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent } from "../src/mcp/page.js";
@@ -325,7 +325,10 @@ describe("a gateway decision that takes time", () => {
     const grant = parseGrant([local.origin, parts], ["127.0.0.1"]);
     // The name takes a while to resolve: longer than the driver takes to hand back its capture.
     let resolved = 0;
+    let arrived: () => void = () => undefined;
+    const lookupStarted = new Promise<void>((done) => (arrived = done));
     const slow = await startGateway(grant, async () => {
+      arrived();
       await settle(300);
       resolved += 1;
       return ["127.0.0.1"];
@@ -338,8 +341,9 @@ describe("a gateway decision that takes time", () => {
         // The page asks for its part and the capture is taken before the gateway has decided.
         if (url.endsWith("/with-part")) {
           part = viaGateway(slow, `${parts}/tides`);
-          // Long enough for the request to reach the gateway, not for the name to resolve.
-          await settle(100);
+          // The request has reached the gateway, and its name has not resolved yet.
+          await lookupStarted;
+          expect(resolved).toBe(0);
         }
         return { url, status: 200, title: "T", text: "some text", links: [], requests: [url] };
       },
@@ -355,6 +359,57 @@ describe("a gateway decision that takes time", () => {
     await slow.close();
     await local.close();
     expect(local.seen).toEqual([]);
+  });
+});
+
+describe("a name that never resolves", () => {
+  it("is refused when its time is up, and holds neither the read, the next one nor close", async () => {
+    const local = await listen(pages);
+    const port = new URL(local.origin).port;
+    const parts = `http://parts.example:${port}`;
+    const grant = parseGrant([local.origin, parts], ["127.0.0.1"]);
+    let arrived: () => void = () => undefined;
+    const lookupStarted = new Promise<void>((done) => (arrived = done));
+    let answer: (addresses: string[]) => void = () => undefined;
+    const stalled = await startGateway(
+      grant,
+      () => {
+        arrived();
+        return new Promise<string[]>((done) => (answer = done));
+      },
+      200,
+    );
+    let part: Promise<{ status: number; body: string }> | undefined;
+    let closed = 0;
+    const driver: PageDriver = {
+      browser: "chromium",
+      name: "agent-browser",
+      async read(url) {
+        if (url.endsWith("/with-part")) {
+          part = viaGateway(stalled, `${parts}/tides`);
+          await lookupStarted;
+        }
+        return { url, status: 200, title: "T", text: "some text", links: [], requests: [url] };
+      },
+      async close() {
+        closed += 1;
+      },
+    };
+    const navigator = new Navigator({ grant, start: async () => driver, watch: stalled.watch });
+    const started = Date.now();
+    expect(await navigator.navigate({ operation: "read", url: `${local.origin}/with-part` })).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
+    expect((await part)!.status).toBe(502);
+    expect(await navigator.navigate({ operation: "read", url: `${local.origin}/alone` })).toMatchObject({ outcome: "complete" });
+    expect(await navigator.navigate({ operation: "close" })).toMatchObject({ outcome: "complete" });
+    expect(closed).toBe(1);
+    expect(Date.now() - started).toBeLessThan(5_000);
+    // The answer comes after all: nothing is connected for it.
+    answer(["127.0.0.1"]);
+    await settle(100);
+    expect(local.seen).toEqual([]);
+    expect(RESOLVE_TIMEOUT_MS).toBe(10_000);
+    await stalled.close();
+    await local.close();
   });
 });
 

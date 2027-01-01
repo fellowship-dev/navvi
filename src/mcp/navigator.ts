@@ -57,7 +57,7 @@ export interface NavigateResult {
   links?: LinkRecord[];
   /** Origins outside the grant that the page asked for. A granted host the gateway refused is named in `reason`. */
   refused?: string[];
-  /** The origins this server may reach. Given with every refusal. */
+  /** The origins this server may reach. Given with an origin that was denied and with a capture that lists refused origins. */
   granted?: string[];
   browser?: BrowserName;
   driver?: PageDriver["name"];
