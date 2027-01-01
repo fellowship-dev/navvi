@@ -15,8 +15,10 @@ import { parsePageContent, READ_PAGE, withoutFragment, type PageContent } from "
 
 const NAVIGATION_TIMEOUT_MS = 45_000;
 export const INTERRUPTED_ATTEMPTS = 3;
-/** How long the address a page sent the tab to may take to answer before the read goes on without it. Each attempt to take the text waits this long at most. */
-const SENT_ON_TIMEOUT_MS = 5_000;
+/** How long the page a page sent the tab to may take to load, counted once from when the read first waits for it. After that the read has failed. */
+const SENT_ON_TIMEOUT_MS = 10_000;
+/** How often the tab is asked whether it has arrived. */
+const ARRIVAL_POLL_MS = 50;
 /** How long the browser may take to answer with the page's text. A tab that is between two documents does not answer. */
 const CAPTURE_TIMEOUT_MS = 5_000;
 /** How often the page's text is asked for when the tab changed document under the question. */
@@ -73,11 +75,20 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   const documents: string[] = [];
   /** The request with which the page sent the tab on, after the one that opened it: a refresh, a script, a form. */
   let sentOn: Request | undefined;
-  /** The document the tab was showing when the page sent it on. */
-  let sentFrom: string | undefined;
   /** The last request of that navigation: `sentOn` itself, or the last redirect after it. Its answer is the document's. */
   let sentOnLast: Request | undefined;
   let onSentOn: () => void = () => undefined;
+  /** How many times the tab has changed what it shows, and how many it had when the page sent it on. */
+  let commits = 0;
+  let commitsWhenSent = 0;
+  /** The tab has shown something newer than the page that sent it on, and a load has finished since. */
+  let arrived = false;
+  page.on("framenavigated", (frame) => {
+    if (frame === page.mainFrame()) commits += 1;
+  });
+  page.on("load", () => {
+    if (commits > commitsWhenSent) arrived = true;
+  });
   page.on("request", (request) => {
     requests.push(request.url());
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
@@ -85,7 +96,8 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
       if (documents.length > 0 && request.redirectedFrom() === null) {
         sentOn = request;
         sentOnLast = request;
-        sentFrom = documents.at(-1);
+        commitsWhenSent = commits;
+        arrived = false;
         onSentOn();
       } else if (sentOn !== undefined) {
         // A redirect of the navigation the page started: the document is the answer to its last request.
@@ -105,7 +117,6 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
       documents.length = 0;
       sentOn = undefined;
       sentOnLast = undefined;
-      sentFrom = undefined;
       const left = new Promise<null>((done) => (onSentOn = () => done(null)));
       // A page that sends the tab on while it loads never finishes loading: the read goes on with where it was sent.
       const loading = page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
@@ -128,26 +139,21 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
         clearTimeout(timer);
       }
     };
+    /** When the page the tab was sent to must have loaded; set when the read first waits for it. */
+    let deadline: number | undefined;
     for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
       // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
       await options.quiet();
       if (sentOn !== undefined) {
-        // The page sent the tab on: the answer to that request says the tab is on its way, so it is waited for, within a limit.
-        await within(sentOn.response(), SENT_ON_TIMEOUT_MS);
-        const from = sentFrom === undefined ? undefined : withoutFragment(sentFrom);
-        if (from !== undefined && withoutFragment(sentOn.url()) !== from) {
-          // The text is taken from the page the tab was sent to once that page has loaded, as it is from a page that was asked for.
-          const loaded = await within(
-            page.waitForURL((address) => withoutFragment(address.href) !== from, { waitUntil: "load", timeout: SENT_ON_TIMEOUT_MS }).then(() => true),
-            SENT_ON_TIMEOUT_MS + 1_000,
-          );
-          if (loaded !== true) {
-            failure = "the page sent the tab to another address, and that address had not loaded";
-            continue;
-          }
-        }
+        // The gateway has refused an address outside the grant, and the tab does not go there: nothing is waited for.
+        const outside = documents.find((document) => !options.granted(document));
+        if (outside !== undefined) return failed("the page sent the tab to an address outside the grant");
+        // The text is taken from the page the tab was sent to once that page has loaded, as it is from a page that was asked for.
+        deadline ??= Date.now() + SENT_ON_TIMEOUT_MS;
+        while (!arrived && Date.now() < deadline) await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
+        if (!arrived) return failed("the page sent the tab to another address, and that address had not loaded");
         // After redirects the document is the answer to the last request of the navigation, not to the first.
-        const answer = await within((sentOnLast ?? sentOn).response(), SENT_ON_TIMEOUT_MS);
+        const answer = await within((sentOnLast ?? sentOn).response(), CAPTURE_TIMEOUT_MS);
         sentOnAnswer = answer === null ? null : { url: answer.url(), status: answer.status() };
         await options.quiet();
       }
@@ -160,10 +166,8 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
           timer = setTimeout(() => expired(new Error("the tab was between two documents and showed neither")), CAPTURE_TIMEOUT_MS);
         });
         const taken = parsePageContent(await Promise.race([answer, late]));
-        // The tab was sent on and still shows the page that sent it: it is between two documents, and the text is the old one's.
-        if (sentOn !== undefined && sentFrom !== undefined && withoutFragment(sentOn.url()) !== withoutFragment(sentFrom) && withoutFragment(taken.url) === withoutFragment(sentFrom)) {
-          throw new Error("the page sent the tab to another address, and the tab has not arrived there");
-        }
+        // The page sent the tab on while the text was taken: the text is the old page's, so it is taken again.
+        if (sentOn !== undefined && !arrived) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
         content = taken;
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.

@@ -160,6 +160,25 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
     case "/slow.js":
       setTimeout(() => void (res.destroyed || send(200, `fetch("${out}/from-slow").catch(() => {});`, { "content-type": "text/javascript" })), 2_000);
       return;
+    case "/sub-self":
+      // A form sent to the page's own address, which answers with a redirect to the slow page.
+      if (req.method === "POST") return send(302, "", { location: "/slow" });
+      return send(200, html("Form to itself", `<h1>Form to itself</h1><p>This page sends a form to its own address.</p>
+        <form id="go" method="post" action="/sub-self"><input name="word" value="tide"></form><script>document.getElementById("go").submit();</script>`));
+    case "/sub-back":
+      // The tab is sent away once, and the address it is sent to redirects back here.
+      return send(200, html("There and back", `<h1>There and back</h1><p>This page sends the tab away once and it comes back.</p>
+        <script>if (!sessionStorage.getItem("back")) { sessionStorage.setItem("back", "1"); location.href = "/hop-back"; }</script>`));
+    case "/hop-back":
+      return send(302, "", { location: "/sub-back" });
+    case "/sub-stuck":
+      return send(200, html("Refresh to a stuck page", "<h1>Refresh to a stuck page</h1><p>This page sends the tab to a page that does not finish loading.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/stuck">'));
+    case "/stuck":
+      return send(200, html("Stuck page", '<h1>Stuck page</h1><p>The picture of this page is not answered in time.</p><img src="/never" alt="">'));
+    case "/never":
+      // Answered long after the read has given up.
+      setTimeout(() => void (res.destroyed || send(200, "", { "content-type": "image/gif" })), 20_000).unref();
+      return;
     case "/worker":
       // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">
@@ -988,7 +1007,10 @@ describe("navvi mcp, through an MCP client", () => {
     await navigate({ operation: "close" });
     for (const path of ["/sub-meta", "/sub-location", "/sub-form"]) {
       for (let round = 1; round <= REPEATS; round++) {
+        const started = Date.now();
         const page = await read(`${site.origin}${path}`);
+        // A refused address is not waited for. The first read starts the browser, so it is not timed.
+        if (round > 1) expect(Date.now() - started, `${path}, read ${round}`).toBeLessThan(5_000);
         expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "denied", source: `${site.origin}${path}`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin`, granted: [site.origin, dead] });
         expect(page.text, `${path}, read ${round}`).toBeUndefined();
       }
@@ -1014,6 +1036,32 @@ describe("navvi mcp, through an MCP client", () => {
     expect(page.text).toContain("when its last script arrives");
     await settle(500);
     expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
+  it.runIf(browser === "camoufox")("waits for the page at the end of a form sent to the page's own address", async () => {
+    // The first request of the navigation has the sender's address; the page that is read is the one the redirect ends at.
+    const page = await read(`${site.origin}/sub-self`);
+    expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-self`, url: `${site.origin}/slow`, title: "Slow page", refused: [outsider.origin] });
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
+  it.runIf(browser === "camoufox")("reads a page the tab came back to, without a status", async () => {
+    const page = await read(`${site.origin}/sub-back`);
+    // Two documents were asked for at this address, so which answer the text belongs to is not known.
+    expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-back`, title: "There and back" });
+    expect(page.status).toBeUndefined();
+    expect(page.text).toContain("it comes back");
+  }, 60_000);
+
+  it.runIf(browser === "camoufox")("gives up on a page the tab was sent to that does not load in ten seconds", async () => {
+    const started = Date.now();
+    const page = await read(`${site.origin}/sub-stuck`);
+    expect(page).toMatchObject({ outcome: "blocked", source: `${site.origin}/sub-stuck`, reason: expect.stringContaining("had not loaded") });
+    expect(page.text).toBeUndefined();
+    const took = Date.now() - started;
+    expect(took).toBeGreaterThan(9_000);
+    expect(took).toBeLessThan(18_000);
   }, 60_000);
 
   it("reads the page a page sends the tab to inside the grant, and says when that page fails", async () => {

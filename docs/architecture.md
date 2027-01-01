@@ -193,7 +193,7 @@ The test is whether a reader who has not opened the code can place a new file.
 | `bin/cli.ts` | 581 | The `navvi` binary: argv in, process exit code out. Commands, the stdio and file question protocols, and nothing about how a page is read. |
 | `src/main.ts` | 212 | One run as a function. Parses input, builds the chooser, calls the crawler, returns a `RunSummary`. The Apify actor entry point. |
 | `make` | 1727 | U11, `navvi make`: one whole **compile** as a function. The sequence spec → sample → investigate → reconcile → schema → determinism → compile → verify, the work directory and the ledger that decides whether a stage has to run again, `--answer`, and a page opened outside `browser`. |
-| `mcp` | 1253 | `navvi mcp`: an MCP server over stdio with one tool, `navigate`. The grant (exact origins), the gateway (a proxy that is the browser's only route and answers for every other origin itself), the two drivers (agent-browser for Chromium, Playwright for Camoufox) and the rule that turns a capture into `complete`, `partial`, `denied` or `blocked`. It uses `browser` to launch and `input` for the address rules, and no stage. |
+| `mcp` | 1259 | `navvi mcp`: an MCP server over stdio with one tool, `navigate`. The grant (exact origins), the gateway (a proxy that is the browser's only route and answers for every other origin itself), the two drivers (agent-browser for Chromium, Playwright for Camoufox) and the rule that turns a capture into `complete`, `partial`, `denied` or `blocked`. It uses `browser` to launch and `input` for the address rules, and no stage. |
 
 **stages** — the phases of one run. A stage may use another stage and the whole
 vocabulary.

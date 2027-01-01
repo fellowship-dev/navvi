@@ -259,7 +259,7 @@ proxy for nothing new for half a second; a page that keeps asking is read
 anyway after three seconds. What a page asks for as it loads, or right after,
 is then part of the result. When a page sends the tab to another page, Camoufox
 reads that page once it has loaded too, and says `blocked` when it has not
-loaded within ten seconds; Chromium reads what the tab shows after the quiet
+loaded ten seconds after the read began to wait for it; Chromium reads what the tab shows after the quiet
 half second, and the result is `partial` because that page's status is not
 known.
 

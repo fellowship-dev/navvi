@@ -48,5 +48,7 @@ export interface DriverOptions {
   gatewayUrl: string;
   /** Resolves when the browser has asked the gateway for nothing new for a moment; see `Gateway.quiet`. Awaited after a page loads, before its text is taken. */
   quiet: () => Promise<void>;
+  /** Whether an address is inside the grant. A driver asks only to stop waiting for a page the gateway has refused; the navigator decides the outcome. */
+  granted: (url: string) => boolean;
   headed: boolean;
 }
