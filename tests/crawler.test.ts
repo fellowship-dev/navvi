@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildCrawleeLaunchContext, profileDir } from "../src/browser/launch.js";
+import { missingBrowser } from "../src/browser/relaunch.js";
 import { RecordedChooser } from "../src/chooser/recorded.js";
 import { ProxyConfiguration } from "crawlee";
 import { NavviError } from "../src/billing/budget.js";
@@ -78,12 +79,12 @@ function keyFor(urls: string[], input: { goal?: string; description?: string; fi
 
 describe("launch context (KTD4)", () => {
   it("camoufox sets useFingerprints false with the firefox launcher; chromium sets it true", async () => {
-    // Building the Camoufox context reads the fetched browser's version file; CI installs only Chromium.
+    // Building the Camoufox context needs the downloaded browser; CI installs only Chromium.
     let camoufox: Awaited<ReturnType<typeof buildCrawleeLaunchContext>> | null = null;
     try {
       camoufox = await buildCrawleeLaunchContext({ browser: "camoufox", headed: false, storageDir: dir, profileDomain: "example.com", profileName: "store" });
     } catch (error) {
-      if (!/camoufox fetch/i.test(String(error))) throw error;
+      if (missingBrowser(error) !== "camoufox") throw error;
       console.warn("camoufox not installed here; skipping the camoufox half of the launch-context test");
     }
     if (camoufox) {

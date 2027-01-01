@@ -129,6 +129,11 @@ One compiler, Jev first.
   with no browser ends in one line naming the command instead of a stack trace.
   CI installs the packed package without the lockfile on Linux and macOS and
   follows that first run with both browsers.
+- **That line no longer depends on GitHub.** With no Camoufox downloaded,
+  camoufox-js started a download in the background. Offline, or over GitHub's
+  limit for callers without a token, its failed release lookup ended the run
+  with a stack trace before navvi's line. Navvi now checks the install
+  directory first and makes no request.
 - **Release.** `npm publish` builds first, so `dist/` cannot ship stale.
 - **Docs and demos.** New README; `docs/decisions-race.gif` (the same 19 real
   navigation decisions: Jev 3.6× faster than Haiku over the API, 8–11× faster than
