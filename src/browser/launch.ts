@@ -20,7 +20,12 @@ export interface LaunchSpec {
   /**
    * Camoufox only: the proxy is the browser's single route. Requests to
    * loopback go through it too (Firefox sends those direct by default) and
-   * WebRTC, which does not use an HTTP proxy, is off.
+   * WebRTC, which does not use an HTTP proxy, is off. The ad blocker Camoufox
+   * bundles is left out: while it loads its lists, in the first seconds of a
+   * browser, it holds a page's requests, so a request is neither sent nor
+   * reported until well after the page has loaded, and whoever reads the page
+   * cannot tell what it asked for. What is reached is the proxy's decision,
+   * with or without it.
    */
   proxyOnly?: boolean | undefined;
 }
@@ -56,11 +61,15 @@ async function camoufoxLaunchOptions(spec: { headed?: boolean | undefined; proxy
     headless: !spec.headed,
     proxy: spec.proxyUrl,
     geoip: false,
+    ...(spec.proxyOnly ? { exclude_addons: [...PROXY_ONLY_EXCLUDED_ADDONS] } : {}),
     ...(executable ? { executable_path: executable } : {}),
   })) as LaunchOptions;
   if (spec.proxyOnly) options.firefoxUserPrefs = { ...options.firefoxUserPrefs, ...PROXY_ONLY_PREFS };
   return options;
 }
+
+/** The addon Camoufox bundles that a proxy-only browser starts without; see `proxyOnly`. */
+export const PROXY_ONLY_EXCLUDED_ADDONS = ["UBO"] as const;
 
 /**
  * Firefox preferences that leave the proxy as the only route. Without the

@@ -46,5 +46,7 @@ export class DriverError extends Error {
 export interface DriverOptions {
   /** The gateway's proxy URL. The browser gets no other route. */
   gatewayUrl: string;
+  /** Resolves when the browser has asked the gateway for nothing new for a moment; see `Gateway.quiet`. Awaited after a page loads, before its text is taken. */
+  quiet: () => Promise<void>;
   headed: boolean;
 }

@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -17,11 +17,13 @@ import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
  * its status and the requests it made. This file only starts it
  * with the gateway as its proxy and turns its JSON into a `PageCapture`.
  *
- * It uses five agent-browser commands and no other: `open`, `get`,
- * `network requests`, `eval` and `close`. `eval` is sent one script, the fixed
- * one in `page.ts`, because agent-browser's own `get text` answers with hidden
- * text when a page shows none, and its snapshot gives links in no fixed order.
- * Nothing a tool caller writes becomes a script or a selector.
+ * It uses six agent-browser commands and no other: `open`, `get`,
+ * `network requests`, `console`, `eval` and `close`. `eval` is sent one script,
+ * the fixed one in `page.ts`, because agent-browser's own `get text` answers
+ * with hidden text when a page shows none, and its snapshot gives links in no
+ * fixed order. A second fixed script, `NOTE_SOCKETS`, is registered for every
+ * document, because agent-browser does not list a WebSocket among a page's
+ * requests. Nothing a tool caller writes becomes a script or a selector.
  *
  * agent-browser runs with its own empty home directory and a cleaned
  * environment, so a configuration file or a `NO_PROXY` variable on this
@@ -47,6 +49,28 @@ const COMMAND_TIMEOUT_MS = 60_000;
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 /** agent-browser closes an idle browser by itself, so one that outlives its server does not stay. */
 const IDLE_TIMEOUT = "5m";
+/** Where Chromium is when a navigation got no page to show. */
+const ERROR_PAGE = "chrome-error:";
+
+/**
+ * agent-browser reports a page's requests and leaves its WebSockets out. This
+ * script runs in every document before the page's own and writes the address of
+ * each WebSocket the page or a frame opens to the console, where `console`
+ * reads it. It changes nothing else about `WebSocket`. Like the page script,
+ * it runs inside the page: a page can write such a line itself, which only
+ * makes its own read `partial`.
+ */
+const SOCKET_NOTE = "navvi-websocket ";
+const NOTE_SOCKETS = `(() => {
+  const note = console.debug.bind(console);
+  window.WebSocket = new Proxy(window.WebSocket, {
+    construct(target, args, newTarget) {
+      try { note(${JSON.stringify(SOCKET_NOTE)} + new URL(String(args[0]), location.href).href); } catch {}
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+})();
+`;
 
 interface Reply {
   success: boolean;
@@ -79,6 +103,8 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
   // agent-browser keeps a socket under its home, and a socket path has about a hundred bytes: on macOS the
   // temporary directory alone takes half of them. The home is this server's own, so a short fixed name is unique.
   const home = await mkdtemp(join(tmpdir(), "nv-"));
+  const socketsScript = join(home, "sockets.js");
+  await writeFile(socketsScript, NOTE_SOCKETS);
   const env = cleanEnvironment(home);
   const session = "navvi";
   // Every command carries the launch settings, so a browser agent-browser has to start again starts behind the gateway too.
@@ -89,6 +115,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     "--proxy", options.gatewayUrl,
     "--args", CHROMIUM_ARGS.join("\n"),
     "--idle-timeout", IDLE_TIMEOUT,
+    "--init-script", socketsScript,
     ...(options.headed ? ["--headed"] : []),
   ];
 
@@ -142,8 +169,20 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     return Array.isArray(asked) ? asked.map(record) : [];
   }
 
+  /** The addresses of the WebSockets the page and its frames opened since the console was last cleared. */
+  async function sockets(): Promise<string[]> {
+    const messages = record((await one(["console"])).data).messages;
+    return (Array.isArray(messages) ? messages : []).map((message) => text(record(message).text)).filter((line) => line.startsWith(SOCKET_NOTE)).map((line) => line.slice(SOCKET_NOTE.length));
+  }
+
+  /** Every address the page asked for: the requests agent-browser lists, and the WebSockets it does not. */
+  async function asked(requests: Array<Record<string, unknown>>): Promise<string[]> {
+    return [...requests.map((request) => text(request.url)).filter(Boolean), ...(await sockets())];
+  }
+
   async function read(url: string): Promise<PageCapture> {
     await one(["network", "requests", "--clear"]);
+    await one(["console", "--clear"]);
     const opened = await one(["open", url]);
     if (!opened.success) {
       const requests = await recorded();
@@ -157,14 +196,31 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
         title: "",
         text: "",
         links: [],
-        requests: requests.map((request) => text(request.url)).filter(Boolean),
+        requests: await asked(requests),
       };
     }
+    // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
+    await options.quiet();
     // One evaluation gives the address, the title, the text and the links, so they are of one document.
     const content = parsePageContent(record((await one(["eval", READ_PAGE])).data).result);
     // Asked for after the text was taken, so the list covers the whole read.
     const requests = await recorded();
     const shown = originOf(content.url) !== null ? content.url : text(record((await one(["get", "url"])).data).url);
+    if (shown.startsWith(ERROR_PAGE)) {
+      // The page sent the tab on (a refresh, a script, a form) and Chromium shows its own error page for the answer.
+      // As after a failed load, the document it asked for is the address that matters, and nothing of the error page is the page's.
+      const last = requests.filter((request) => request.resourceType === "Document").at(-1);
+      const status = typeof last?.status === "number" ? last.status : null;
+      return {
+        url: text(last?.url) || url,
+        status,
+        ...(status === null ? { failure: "the browser showed its own error page" } : {}),
+        title: "",
+        text: "",
+        links: [],
+        requests: await asked(requests),
+      };
+    }
     // The status is the one of the document that was read. agent-browser does not say which frame a request
     // belongs to, so the page's own document is the first one that was not a redirect (a status that makes a
     // browser go elsewhere; a 300 or a 304 does not): a frame's comes later.
@@ -182,7 +238,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       textCut: content.textCut,
       links: content.links,
       linksCut: content.linksCut,
-      requests: requests.map((request) => text(request.url)).filter(Boolean),
+      requests: await asked(requests),
     };
   }
 

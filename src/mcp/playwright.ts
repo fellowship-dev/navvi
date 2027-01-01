@@ -1,10 +1,10 @@
-import type { Page } from "playwright";
+import type { Page, Request } from "playwright";
 import { launch, type LaunchedBrowser } from "../browser/launch.js";
 import { missingBrowserMessage, type BrowserPins } from "../browser/relaunch.js";
 import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
-import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
+import { parsePageContent, READ_PAGE, withoutFragment, type PageContent } from "./page.js";
 
 /**
  * Camoufox, driven by the Playwright this package already pins. agent-browser
@@ -15,6 +15,12 @@ import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
 
 const NAVIGATION_TIMEOUT_MS = 45_000;
 export const INTERRUPTED_ATTEMPTS = 3;
+/** How long the address a page sent the tab to may take to answer before the read goes on without it. */
+const SENT_ON_TIMEOUT_MS = 5_000;
+/** How long the browser may take to answer with the page's text. A tab that is between two documents does not answer. */
+const CAPTURE_TIMEOUT_MS = 5_000;
+/** How often the page's text is asked for when the tab changed document under the question. */
+const CAPTURE_ATTEMPTS = 2;
 
 export interface Opened {
   /** What the document answered with; null when the browser gave no response. */
@@ -65,9 +71,17 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   let lastDocument: string | undefined;
   /** The documents the tab itself was sent to during the current attempt, redirects included. */
   const documents: string[] = [];
+  /** The request with which the page sent the tab on, after the one that opened it: a refresh, a script, a form. */
+  let sentOn: Request | undefined;
+  let onSentOn: () => void = () => undefined;
   page.on("request", (request) => {
     requests.push(request.url());
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      // A redirect continues the navigation before it; anything else after the first document is a new one.
+      if (documents.length > 0 && request.redirectedFrom() === null) {
+        sentOn = request;
+        onSentOn();
+      }
       lastDocument = request.url();
       documents.push(request.url());
     }
@@ -80,14 +94,45 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     lastDocument = undefined;
     const opened = await openWithRetry(async () => {
       documents.length = 0;
-      const response = await page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+      sentOn = undefined;
+      const left = new Promise<null>((done) => (onSentOn = () => done(null)));
+      // A page that sends the tab on while it loads never finishes loading: the read goes on with where it was sent.
+      const loading = page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+      loading.catch(() => undefined);
+      const response = await Promise.race([loading, left]);
       return response === null ? null : { url: response.url(), status: response.status() };
     });
-    if (opened.failure !== undefined) {
-      return { url: lastDocument ?? url, status: null, failure: opened.failure, title: "", text: "", links: [], requests: [...requests] };
+    const failed = (failure: string): PageCapture => ({ url: lastDocument ?? url, status: null, failure, title: "", text: "", links: [], requests: [...requests] });
+    if (opened.failure !== undefined) return failed(opened.failure);
+    let content: PageContent | undefined;
+    let failure = "";
+    for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
+      // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
+      await options.quiet();
+      if (sentOn !== undefined) {
+        // The page sent the tab on: the answer to that request says where the tab is, so it is waited for, within a limit.
+        const answered = sentOn.response().catch(() => null);
+        await Promise.race([answered, new Promise((done) => setTimeout(done, SENT_ON_TIMEOUT_MS))]);
+        await options.quiet();
+      }
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        // One evaluation gives the address, the title, the text and the links, so they are of one document.
+        const answer = page.evaluate(READ_PAGE);
+        answer.catch(() => undefined);
+        const late = new Promise<never>((_, expired) => {
+          timer = setTimeout(() => expired(new Error("the tab was between two documents and showed neither")), CAPTURE_TIMEOUT_MS);
+        });
+        content = parsePageContent(await Promise.race([answer, late]));
+      } catch (error) {
+        // The tab changed document under the question. It is asked once more, when the browser is quiet again.
+        failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
+      } finally {
+        clearTimeout(timer);
+      }
     }
-    // One evaluation gives the address, the title, the text and the links, so they are of one document.
-    const content = parsePageContent(await page.evaluate(READ_PAGE));
+    // Nothing was read: the result is about the last address the tab was sent to.
+    if (content === undefined) return failed(failure);
     const shown = originOf(content.url) !== null ? content.url : page.url();
     // The status is the one of the document that was read: the response is for its address, and the tab was
     // sent there once. A page that loaded itself again has a second document at that address; its status is not known.

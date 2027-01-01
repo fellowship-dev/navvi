@@ -41,6 +41,14 @@ export interface Gateway {
    * Starting a watch ends the one before it.
    */
   watch(): GatewayWatch;
+  /**
+   * Resolves when the browser has asked for nothing new for `QUIET_MS`, counted
+   * from this call at the earliest, and no request is waiting for its decision;
+   * or after `QUIET_LIMIT_MS`. A driver waits for it between a page's load and
+   * taking its text, so what a page asks for as it loads has been asked, and
+   * reported by the browser, before the page is judged.
+   */
+  quiet(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -55,16 +63,31 @@ const CANARY_PAGE = `<!doctype html><title>${CANARY_TITLE}</title><p>${CANARY_TI
 const UPSTREAM_TIMEOUT_MS = 30_000;
 /** How long a name may take to resolve. A lookup the system never answers must not hold a read. */
 export const RESOLVE_TIMEOUT_MS = 10_000;
+/** How long the browser must have asked for nothing new before a page's text is taken. */
+export const QUIET_MS = 500;
+/** How long a page that keeps asking can hold its own read. */
+export const QUIET_LIMIT_MS = 3_000;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
 type Verdict = { ok: true; address: string } | { ok: false; status: 403 | 502 };
 
-export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, resolveTimeoutMs: number = RESOLVE_TIMEOUT_MS): Promise<Gateway> {
+/** The gateway's time limits; a test shortens them. */
+export interface GatewayTimes {
+  resolveTimeoutMs?: number;
+  quietMs?: number;
+  quietLimitMs?: number;
+}
+
+export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, times: GatewayTimes = {}): Promise<Gateway> {
+  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS } = times;
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
   let current: { hosts: Set<string>; pending: Set<Promise<Verdict>> } | undefined;
+  /** When the last request arrived, and how many are waiting for their decision. */
+  let lastArrival = 0;
+  let deciding = 0;
 
   /** The address to connect to for a granted host, checked at the moment of connecting. */
   async function decide(host: string): Promise<Verdict> {
@@ -93,7 +116,10 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   /** `decide`, with the decision recorded for the watch that was current when the request arrived. */
   function addressFor(host: string): Promise<Verdict> {
     const watch = current;
-    const decision = decide(host);
+    deciding += 1;
+    const decision = decide(host).finally(() => {
+      deciding -= 1;
+    });
     if (watch === undefined) return decision;
     watch.pending.add(decision);
     return decision.then((verdict) => {
@@ -106,6 +132,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     const refuse = (status: number) => {
       res.writeHead(status, { "content-length": "0", connection: "close" }).end();
     };
+    lastArrival = Date.now();
     void (async () => {
       let url: URL;
       try {
@@ -149,6 +176,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       client.end(`HTTP/1.1 ${status} ${text}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);
     };
     client.on("error", () => client.destroy());
+    lastArrival = Date.now();
     void (async () => {
       let target: URL;
       try {
@@ -204,6 +232,17 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
           return [...watch.hosts];
         },
       };
+    },
+    quiet: async () => {
+      const called = Date.now();
+      for (;;) {
+        const now = Date.now();
+        // While a request waits for its decision the browser is not done asking.
+        const quietAt = (deciding > 0 ? now : Math.max(lastArrival, called)) + quietMs;
+        const wait = Math.min(quietAt, called + quietLimitMs) - now;
+        if (wait <= 0) return;
+        await new Promise((done) => setTimeout(done, wait));
+      }
     },
     close: () =>
       new Promise<void>((done) => {

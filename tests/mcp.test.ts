@@ -9,7 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { main } from "../bin/cli.js";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
-import { CANARY_TITLE, CANARY_URL, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
+import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_MS, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent } from "../src/mcp/page.js";
@@ -70,6 +70,8 @@ async function deadOrigin(): Promise<string> {
 
 let outsider: Site;
 let site: Site;
+/** Answers held until the service worker of `/worker` has made both its requests. */
+const afterWorker: Array<() => void> = [];
 
 function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
   const out = outsider.origin;
@@ -122,13 +124,41 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, html("Based", '<h1>Based</h1><a href="page">Relative to the base</a>').replace("<head>", '<head><base href="/deep/">'));
     case "/long":
       return send(200, html("Long", `<p>${"tides".repeat(4_050)}</p>`));
+    case "/sub-ws":
+      return send(200, html("Socket", `<h1>Socket</h1><p>This page opens a socket to another origin and asks it for nothing else.</p>
+        <script>try { new WebSocket("${out.replace("http", "ws")}/socket"); } catch {}</script>`));
+    case "/sub-fetch":
+      return send(200, html("Fetch", `<h1>Fetch</h1><p>This page fetches from another origin.</p><script>fetch("${out}/data").catch(() => {});</script>`));
+    case "/sub-fetch-late":
+      // Asked for a moment after the page has loaded.
+      return send(200, html("Late fetch", `<h1>Late fetch</h1><p>This page fetches from another origin once it has loaded.</p>
+        <script>addEventListener("load", () => setTimeout(() => fetch("${out}/late").catch(() => {}), 100));</script>`));
+    case "/sub-meta":
+      return send(200, html("Refresh", "<h1>Refresh</h1><p>This page sends the tab to another origin.</p>").replace("<head>", `<head><meta http-equiv="refresh" content="0; url=${out}/landed">`));
+    case "/sub-location":
+      return send(200, html("Location", `<h1>Location</h1><p>This page sends the tab to another origin.</p><script>location.href = "${out}/landed";</script>`));
+    case "/sub-form":
+      return send(200, html("Form", `<h1>Form</h1><p>This page sends a form to another origin.</p>
+        <form id="go" method="post" action="${out}/landed"><input name="word" value="tide"></form><script>document.getElementById("go").submit();</script>`));
     case "/worker":
-      return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p>
+      // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
+      return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">
         <script>navigator.serviceWorker.register("/sw.js").catch(() => {});</script>`));
     case "/sw.js":
-      return send(200, `self.addEventListener("install", (event) => { self.skipWaiting(); event.waitUntil(Promise.allSettled([fetch("${out}/from-worker"), fetch("/worker-ran")])); });`, { "content-type": "text/javascript" });
+      return send(200, `self.addEventListener("install", (event) => { self.skipWaiting(); event.waitUntil(fetch("${out}/from-worker").catch(() => {}).then(() => fetch("/worker-ran")).catch(() => {})); });`, { "content-type": "text/javascript" });
     case "/worker-ran":
+      for (const answer of afterWorker.splice(0)) answer();
       return send(200, "ok");
+    case "/after-worker": {
+      const answer = (): void => {
+        clearTimeout(timer);
+        if (!res.writableEnded) send(200, "", { "content-type": "image/gif" });
+      };
+      // A browser whose worker never runs still gets its answer, and the test then fails on what it asserts.
+      const timer = setTimeout(answer, 15_000);
+      afterWorker.push(answer);
+      return;
+    }
     default:
       return send(404, html("Not found", "<h1>Not found</h1>"));
   }
@@ -315,6 +345,63 @@ describe("the gateway", () => {
     await guarded.close();
     expect(site.seen.length).toBe(before);
   });
+
+  it("counts a request the page starts after it has loaded, because the driver waits for a quiet moment", async () => {
+    const grant = parseGrant([site.origin], ["127.0.0.1"]);
+    const watched = await startGateway(grant, undefined, { quietMs: 300, quietLimitMs: 2_000 });
+    const before = outsider.seen.length;
+    let late: Promise<unknown> | undefined;
+    const driver: PageDriver = {
+      browser: "chromium",
+      name: "agent-browser",
+      async read(url) {
+        const requests = [url];
+        // The page has loaded; a tenth of a second later a script of it asks the other origin for something.
+        if (url.endsWith("/asks-late")) {
+          late = settle(100).then(() => {
+            requests.push(`${outsider.origin}/late`);
+            return viaGateway(watched, `${outsider.origin}/late`);
+          });
+        }
+        // A driver takes the page's text, and the list of what it asked for, when the gateway says the browser is quiet.
+        await watched.quiet();
+        return { url, status: 200, title: "T", text: "some text", links: [], requests: [...requests] };
+      },
+      async close() {},
+    };
+    const navigator = new Navigator({ grant, start: async () => driver, watch: watched.watch });
+    expect(await navigator.navigate({ operation: "read", url: `${site.origin}/asks-late` })).toMatchObject({ outcome: "partial", refused: [outsider.origin] });
+    await late;
+    await watched.close();
+    expect(outsider.seen.length).toBe(before);
+  });
+
+  it("is quiet when nothing new has arrived for a while, and at its limit when a page never stops asking", async () => {
+    const quick = await startGateway(parseGrant([site.origin], ["127.0.0.1"]), undefined, { quietMs: 200, quietLimitMs: 1_000 });
+    const elapsed = async (): Promise<number> => {
+      const started = Date.now();
+      await quick.quiet();
+      return Date.now() - started;
+    };
+    // Nothing has arrived: the moment comes as soon as it can, counted from the call.
+    const idle = await elapsed();
+    expect(idle).toBeGreaterThanOrEqual(180);
+    expect(idle).toBeLessThan(600);
+    // A request that arrives during the wait moves the moment.
+    const late = settle(100).then(() => viaGateway(quick, `${site.origin}/tides`));
+    const moved = await elapsed();
+    expect(moved).toBeGreaterThanOrEqual(280);
+    expect(moved).toBeLessThan(900);
+    await late;
+    // A page that keeps asking holds its read no longer than the limit.
+    const asking = setInterval(() => void viaGateway(quick, `${site.origin}/tides`).catch(() => undefined), 50);
+    const held = await elapsed();
+    clearInterval(asking);
+    expect(held).toBeGreaterThanOrEqual(950);
+    expect(held).toBeLessThan(1_600);
+    expect([QUIET_MS, QUIET_LIMIT_MS]).toEqual([500, 3_000]);
+    await quick.close();
+  });
 });
 
 describe("a gateway decision that takes time", () => {
@@ -369,7 +456,7 @@ describe("a name that never resolves", () => {
     const parts = `http://parts.example:${port}`;
     // parts.example may resolve to loopback here, so only the time limit stands between a late answer and a connection.
     const grant = parseGrant([local.origin, parts], ["127.0.0.1", "parts.example"]);
-    const prompt = await startGateway(grant, async () => ["127.0.0.1"], 200);
+    const prompt = await startGateway(grant, async () => ["127.0.0.1"], { resolveTimeoutMs: 200 });
     expect((await viaGateway(prompt, `${parts}/tides`)).status).toBe(200);
     await prompt.close();
     expect(local.seen).toEqual(["GET /tides"]);
@@ -382,7 +469,7 @@ describe("a name that never resolves", () => {
         arrived();
         return new Promise<string[]>((done) => (answer = done));
       },
-      200,
+      { resolveTimeoutMs: 200 },
     );
     let part: Promise<{ status: number; body: string }> | undefined;
     let closed = 0;
@@ -653,6 +740,10 @@ describe("navvi mcp, through an MCP client", () => {
   let client: Client;
   let dead: string;
   let stderr = "";
+  /** How often a page whose outcome once depended on timing is read. */
+  const REPEATS = 5;
+  /** What a read says of a page whose service worker was refused a request while the page loaded. */
+  const WORKER_OUTCOME: Record<typeof browser, NavigateResult["outcome"]> = { chromium: "complete", camoufox: "complete" };
 
   const navigate = async (args: Record<string, string>): Promise<NavigateResult> => {
     const result = await client.callTool({ name: "navigate", arguments: args });
@@ -694,6 +785,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(Object.keys(schema.properties).sort()).toEqual(["operation", "ref", "url"]);
     expect(schema.properties.operation!.enum).toEqual(["read", "follow", "close"]);
     expect(schema.required).toEqual(["operation"]);
+    expect((schema as { additionalProperties?: unknown }).additionalProperties).toBe(false);
     expect(tools[0]!.description).toContain(site.origin);
   });
 
@@ -812,16 +904,76 @@ describe("navvi mcp, through an MCP client", () => {
 
   it("holds a service worker to the grant too", async () => {
     const page = await read(`${site.origin}/worker`);
-    // The page itself asked for nothing outside the grant. Whether the browser reports the worker's request
-    // as the page's differs, so the result is complete, or partial naming the refused origin, and nothing else.
-    expect(page).toMatchObject({ source: `${site.origin}/worker`, title: "Worker" });
-    if (page.outcome === "partial") expect(page.refused).toEqual([outsider.origin]);
-    else expect(page).toMatchObject({ outcome: "complete" });
-    for (let waited = 0; waited < 10_000 && !site.seen.includes("GET /worker-ran"); waited += 250) await settle(250);
-    // The worker ran and reached its own origin, so its other request was made as well, and stopped.
+    // The page itself asked for nothing outside the grant; its worker did, while the page was loading. Whether
+    // the browser reports the worker's request as the page's differs: WORKER_OUTCOME says what each does today.
+    expect(page).toMatchObject({ source: `${site.origin}/worker`, title: "Worker", outcome: WORKER_OUTCOME[browser] });
+    expect(page.refused).toEqual(WORKER_OUTCOME[browser] === "partial" ? [outsider.origin] : undefined);
+    // The worker ran and reached its own origin after its other request was stopped.
     expect(site.seen).toContain("GET /worker-ran");
     await settle(500);
     expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
+  it("reports a refused WebSocket, when it is the only thing the page asked another origin for", async () => {
+    const page = await read(`${site.origin}/sub-ws`);
+    expect(page).toMatchObject({ outcome: "partial", title: "Socket", reason: expect.stringContaining("outside the grant") });
+    expect(page.refused).toEqual([outsider.origin]);
+    expect(page.text).toContain("This page opens a socket to another origin");
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
+  it("gives a page that asks another origin for something the same outcome on every read", async () => {
+    // From a new browser: in its first seconds Camoufox's bundled ad blocker used to hold a page's requests,
+    // and a page was read before its request had been sent.
+    await navigate({ operation: "close" });
+    for (const path of ["/sub-fetch", "/sub-fetch-late"]) {
+      for (let round = 1; round <= REPEATS; round++) {
+        const page = await read(`${site.origin}${path}`);
+        expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "partial", refused: [outsider.origin], granted: [site.origin, dead] });
+        expect(page.text, `${path}, read ${round}`).toContain("fetches from another origin");
+      }
+    }
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 120_000);
+
+  it("denies a page that sends the tab to another origin, naming that origin, on every read", async () => {
+    for (const path of ["/sub-meta", "/sub-location", "/sub-form"]) {
+      for (let round = 1; round <= REPEATS; round++) {
+        const page = await read(`${site.origin}${path}`);
+        expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "denied", source: `${site.origin}${path}`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin`, granted: [site.origin, dead] });
+        expect(page.text, `${path}, read ${round}`).toBeUndefined();
+      }
+    }
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 300_000);
+
+  it("refuses input it does not know with an input error, and reads nothing", async () => {
+    const before = site.seen.length;
+    const answer = (args: Record<string, string>): Promise<{ failed: boolean; said: string }> =>
+      client.callTool({ name: "navigate", arguments: args }).then(
+        (result) => ({ failed: result.isError === true, said: JSON.stringify(result.content) }),
+        (error: unknown) => ({ failed: true, said: error instanceof Error ? error.message : String(error) }),
+      );
+    const url = `${site.origin}/tides`;
+    // An operation the tool does not have, and fields it does not have beside one it has.
+    const cases: Array<[Record<string, string>, string]> = [
+      [{ operation: "evaluate", url }, "operation"],
+      [{ operation: "read", url, script: "document.title" }, "script"],
+      [{ operation: "read", url, selector: "a[href]" }, "selector"],
+      [{ operation: "follow", ref: "p1-l1", javascript: "1" }, "javascript"],
+    ];
+    for (const [args, field] of cases) {
+      const { failed, said } = await answer(args);
+      expect(failed, said).toBe(true);
+      expect(said).toContain("-32602");
+      expect(said).toContain(field);
+    }
+    expect(site.seen.length).toBe(before);
+    // The server still answers.
+    expect(await read(url)).toMatchObject({ outcome: "complete", title: "Tide table" });
   });
 
   it("closes, and starts a new browser on the next read", async () => {
