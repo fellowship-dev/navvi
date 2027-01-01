@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildCrawleeLaunchContext } from "../src/browser/launch.js";
+import { missingBrowser } from "../src/browser/relaunch.js";
 
 /**
  * Regression for the 2026-09-21 client shadow runs, where two Apify runs ended
@@ -40,12 +41,12 @@ describe("browser pool options", () => {
   });
 
   it("applies the same bound under camoufox", async () => {
-    // Building the Camoufox context reads the fetched browser's version file; the devbox image ships only Chromium.
+    // Building the Camoufox context needs the downloaded browser; the devbox image ships only Chromium.
     let storeProfile: Awaited<ReturnType<typeof buildCrawleeLaunchContext>>;
     try {
       storeProfile = await buildCrawleeLaunchContext({ browser: "camoufox", headed: false });
     } catch (error) {
-      if (!/camoufox fetch/i.test(String(error))) throw error;
+      if (missingBrowser(error) !== "camoufox") throw error;
       console.warn("camoufox not installed here; skipping the camoufox pool bound");
       return;
     }

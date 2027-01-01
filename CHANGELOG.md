@@ -11,7 +11,6 @@ One compiler, Jev first.
   origin itself. Every result says `complete`, `partial`, `denied` or
   `blocked`. Chromium is driven by agent-browser 0.45.1 (Apache-2.0), Camoufox
   by Playwright; the server is built on `@modelcontextprotocol/sdk` 1.32.3 (MIT).
-
 - **One compile core.** `navvi "<prompt>" <url>` and `navvi make` now compile a
   page template through the same code (`src/compile/template.ts`): declared data
   first (JSON-LD, meta), then the page's own JSON payloads, then DOM candidates
@@ -137,6 +136,11 @@ One compiler, Jev first.
   with no browser ends in one line naming the command instead of a stack trace.
   CI installs the packed package without the lockfile on Linux and macOS and
   follows that first run with both browsers.
+- **That line no longer depends on GitHub.** With no Camoufox downloaded,
+  camoufox-js started a download in the background. Offline, or over GitHub's
+  limit for callers without a token, its failed release lookup ended the run
+  with a stack trace before navvi's line. Navvi now checks the install
+  directory first, so finding that the browser is missing needs no request.
 - **Release.** `npm publish` builds first, so `dist/` cannot ship stale.
 - **Docs and demos.** New README; `docs/decisions-race.gif` (the same 19 real
   navigation decisions: Jev 3.6× faster than Haiku over the API, 8–11× faster than

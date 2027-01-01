@@ -5,13 +5,15 @@
 //   node scripts/check-packed-install.mjs [path/to/navvi.tgz]
 // Needs `npm run build` first and the network: npm's registry and both browser
 // downloads. The browsers go to a temporary directory. No model is called.
+// In the run before each download every `fetch` is refused: finding that the
+// browser is missing must not need one.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const work = realpathSync(mkdtempSync(join(tmpdir(), "navvi-packed-")));
@@ -38,6 +40,15 @@ const DOWNLOADS = {
   chromium: ["npx", `playwright@${pins.dependencies.playwright}`, "install", "chromium"],
   camoufox: ["npx", `camoufox-js@${pins.optionalDependencies["camoufox-js"]}`, "fetch"],
 };
+// Loaded into the run that has no browser yet. Every `fetch` is named on stderr,
+// which breaks the one-line check, and answered the way GitHub answers a caller
+// over its rate limit. That answer is what made this run end in a stack trace.
+const noNetwork = join(work, "no-network.mjs");
+writeFileSync(
+  noNetwork,
+  'globalThis.fetch = async (input) => {\n  console.error(`unexpected request: ${input?.url ?? input}`);\n  return new Response("", { status: 403 });\n};\n',
+);
+const NO_NETWORK = { NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(noNetwork).href}`].filter(Boolean).join(" ") };
 const npm = (args, dir) => execFileSync("npm", args, { cwd: dir, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
 const say = (line) => console.log(`check-packed-install: ${line}`);
 
@@ -73,7 +84,7 @@ async function firstRun(browser, flags, urls) {
   const download = DOWNLOADS[browser];
   const command = download.join(" ");
 
-  const before = await run("navvi", crawl);
+  const before = await run("navvi", crawl, { extraEnv: NO_NETWORK });
   const said = before.output.trim();
   // The whole output, not its last line: anything above it that names another download sends people to the wrong build.
   if (before.code !== 1 || said.includes("\n") || !said.startsWith("navvi: ") || !said.includes("is not downloaded") || !said.includes(`Run \`${command}\``)) {

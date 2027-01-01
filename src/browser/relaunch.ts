@@ -274,10 +274,13 @@ export function browserDownloadCommand(browser: BrowserName, pins: BrowserPins):
  * anything else. It matches the sentences camoufox-js 0.12.0 and Playwright
  * 1.60.0 throw and the directory Playwright keeps Chromium in, so a path or a
  * file name that merely contains a browser's name is not taken for one.
+ * camoufox-js has two sentences: one for an install directory that is missing
+ * or empty, one for a directory without its version file.
  */
 export function missingBrowser(error: unknown): BrowserName | undefined {
   for (const line of causeChain(error)) {
     if (/Version information not found at .+ Please run `camoufox fetch` to install/.test(line)) return "camoufox";
+    if (/^Error: Camoufox executable not found at /.test(line)) return "camoufox";
     if (/Executable doesn't exist at .*[\\/]chromium(?:_headless_shell)?-\d+[\\/]/.test(line)) return "chromium";
   }
   return undefined;
