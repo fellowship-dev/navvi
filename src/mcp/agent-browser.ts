@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -74,9 +73,11 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
   const executable = chromiumExecutablePath();
   if (!executable || !existsSync(executable)) throw new DriverError(browserNotDownloadedMessage("chromium", pins));
   const cli = join(dirname(createRequire(import.meta.url).resolve("agent-browser/package.json")), "bin", "agent-browser.js");
-  const home = await mkdtemp(join(tmpdir(), "navvi-mcp-"));
+  // agent-browser keeps a socket under its home, and a socket path has about a hundred bytes: on macOS the
+  // temporary directory alone takes half of them. The home is this server's own, so a short fixed name is unique.
+  const home = await mkdtemp(join(tmpdir(), "nv-"));
   const env = cleanEnvironment(home);
-  const session = `navvi-${process.pid}-${randomBytes(4).toString("hex")}`;
+  const session = "navvi";
   // Every command carries the launch settings, so a browser agent-browser has to start again starts behind the gateway too.
   const settings = [
     "--session", session,

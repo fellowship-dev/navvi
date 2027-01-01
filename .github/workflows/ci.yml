@@ -105,6 +105,8 @@ jobs:
           NAVVI_BROWSER: chromium
         run: npx vitest run tests/mcp.test.ts
       - name: MCP server with Camoufox, the default, driven by Playwright
+        # Also when the Chromium step failed: the two browsers are separate proofs.
+        if: ${{ !cancelled() }}
         env:
           NAVVI_BROWSER: camoufox
         run: npx vitest run tests/mcp.test.ts
