@@ -20,7 +20,7 @@ One compiler, Jev first, and replay you can run on a thousand URLs and believe.
 
 ```bash
 npm install -g navvi
-npx playwright install chromium
+npx camoufox-js@0.12.0 fetch
 navvi "Extract the book title, price and availability" <url>
 ```
 

@@ -9,5 +9,10 @@ try {
   const { execSync } = await import("node:child_process");
   execSync("npx camoufox-js fetch", { stdio: "inherit" });
 } catch (error) {
-  console.warn("[navvi] Camoufox download failed; set NAVVI_BROWSER=chromium or retry with `npx camoufox-js fetch`.");
+  const { readFileSync } = await import("node:fs");
+  const pins = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  console.warn(
+    `[navvi] Camoufox download failed; retry with \`npx camoufox-js@${pins.optionalDependencies["camoufox-js"]} fetch\`, ` +
+      `or run \`npx playwright@${pins.dependencies.playwright} install chromium\` and pass \`--browser chromium\`.`,
+  );
 }

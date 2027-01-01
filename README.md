@@ -71,13 +71,27 @@ Node 22+.
 
 ```bash
 npm install -g navvi
-npx playwright install chromium
+npx camoufox-js@0.12.0 fetch
 navvi "Extract the book title, price and availability" \
-  https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --browser chromium --out books.json
+  https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --out books.json
 ```
 
 Run the same command again, or point it at another page of the same kind
 (`…/sharp-objects_997/index.html`): the saved scraper answers with zero model calls.
+
+Camoufox is the default browser, and the second line downloads it (about 2.5 GB
+on disk on Linux). To use Chromium instead, download it and pass `--browser chromium`:
+
+```bash
+npx playwright@1.60.0 install chromium
+navvi "Extract the book title, price and availability" \
+  https://books.toscrape.com/catalogue/a-light-in-the-attic_1000/index.html --browser chromium --out books.json
+```
+
+`NAVVI_BROWSER=chromium` makes the same choice for every run in a shell. Keep the
+versions in both download commands: without one, `npx` takes the newest release,
+and navvi does not look for the browser build that release downloads. When the
+browser is missing, navvi stops and prints the command to run.
 
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).

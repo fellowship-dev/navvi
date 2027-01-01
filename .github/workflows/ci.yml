@@ -6,7 +6,8 @@ on:
 jobs:
   test:
     name: Offline tests and build (Chromium)
-    runs-on: ubuntu-latest
+    # Playwright 1.60.0 refuses to install Chromium on Ubuntu 26.04, which `ubuntu-latest` now is.
+    runs-on: ubuntu-24.04
     env:
       # Tests use the browser installed below; GitHub already sets CI=true.
       NAVVI_BROWSER: chromium
@@ -39,7 +40,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Ubuntu 24.04 for the same reason as the test job.
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
