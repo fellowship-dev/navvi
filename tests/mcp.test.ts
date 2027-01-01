@@ -92,12 +92,26 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, "");
     case "/unseen":
       return send(200, html("Unseen", '<p style="display:none">all of it is hidden</p>'));
+    case "/hidden-part":
+      return send(200, html("Hidden part", '<p hidden>Invisible words</p><button aria-label="Share"></button>'));
+    case "/hidden-body":
+      return send(200, '<!doctype html><html><head><title>Hidden body</title></head><body style="display:none">Hidden sentence. <a href="/tides">A link nobody sees</a></body></html>');
+    case "/label":
+      return send(200, html("Label", `<p>One link has a very long name.</p><a href="/tides">${"n".repeat(240)}</a> <a href="/">Short</a>`));
+    case "/chapters":
+      return send(200, html("Chapters", `<h1>Chapters</h1><ol>${Array.from({ length: 12 }, (_, i) => `<li><a href="/chapter/${i + 1}">Chapter ${i + 1}</a></li>`).join("")}</ol>`));
+    case "/many":
+      return send(200, html("Many", `<p>More links than one result holds.</p>${Array.from({ length: 201 }, (_, i) => `<a href="/n/${i + 1}">n${i + 1}</a> `).join("")}`));
+    case "/visit": {
+      const returning = (req.headers.cookie ?? "").includes("visited=yes");
+      return send(200, html("Visit", `<p>${returning ? "Welcome back." : "First visit."}</p>`), { "set-cookie": "visited=yes; Path=/" });
+    }
     case "/broken":
       return send(500, html("Broken", "<h1>It broke</h1>"));
     case "/based":
       return send(200, html("Based", '<h1>Based</h1><a href="page">Relative to the base</a>').replace("<head>", '<head><base href="/deep/">'));
     case "/long":
-      return send(200, html("Long", `<p>${"tide ".repeat(LIMITS.textChars / 5 + 50)}</p>`));
+      return send(200, html("Long", `<p>${"tide ".repeat(4_050)}</p>`));
     case "/worker":
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p>
         <script>navigator.serviceWorker.register("/sw.js").catch(() => {});</script>`));
@@ -282,6 +296,10 @@ function fakeDriver(captures: Record<string, Partial<PageCapture> | Error>): { d
 }
 
 describe("the navigator's outcomes", () => {
+  it("has the limits the README states", () => {
+    expect(LIMITS).toEqual({ textChars: 20_000, links: 200, linkTextChars: 200 });
+  });
+
   const grant = parseGrant(["https://a.example"]);
   const make = (captures: Record<string, Partial<PageCapture> | Error>) => {
     const fake = fakeDriver(captures);
@@ -308,6 +326,8 @@ describe("the navigator's outcomes", () => {
       "https://a.example/borrowed": { requests: ["https://a.example/borrowed", "https://cdn.example/app.js", "wss://live.example/feed", "data:image/png;base64,AAAA"] },
       "https://a.example/long": { text: "x".repeat(LIMITS.textChars + 1) },
       "https://a.example/many": { links: Array.from({ length: LIMITS.links + 1 }, (_, i) => ({ text: `l${i}`, url: `https://a.example/${i}` })) },
+      "https://a.example/label": { links: [{ text: "n".repeat(LIMITS.linkTextChars + 1), url: "https://a.example/a" }, { text: "n".repeat(LIMITS.linkTextChars), url: "https://a.example/b" }] },
+      "https://a.example/multiple": { status: 300 },
     });
     expect(await read(navigator, "https://a.example/ok")).toMatchObject({ outcome: "complete", source: "https://a.example/ok", status: 200, text: "some text" });
     expect((await read(navigator, "https://a.example/ok")).reason).toBeUndefined();
@@ -320,6 +340,11 @@ describe("the navigator's outcomes", () => {
     const many = await read(navigator, "https://a.example/many");
     expect(many).toMatchObject({ outcome: "partial", reason: expect.stringContaining("links were cut") });
     expect(many.links).toHaveLength(LIMITS.links);
+    const label = await read(navigator, "https://a.example/label");
+    expect(label).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
+    expect(label.links!.map((link) => link.text.length)).toEqual([200, 200]);
+    // Any status below 400 is an answer; the page's text is what it is judged on.
+    expect(await read(navigator, "https://a.example/multiple")).toMatchObject({ outcome: "complete", status: 300 });
   });
 
   it("calls a page blocked when it failed, and denied when a redirect left the grant", async () => {
@@ -396,6 +421,13 @@ describe("navvi mcp, before anything starts", () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toMatch(message);
     expect(result.stdout).toBe("");
+  });
+
+  it("prints the usage for --help and starts nothing", async () => {
+    const result = await cli(["mcp", "--help"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("navvi mcp --allow-origin <origin>");
+    expect(result.stderr).toBe("");
   });
 });
 
@@ -509,16 +541,37 @@ describe("navvi mcp, through an MCP client", () => {
   });
 
   it("never calls an empty page complete", async () => {
-    for (const path of ["/empty", "/unseen"]) {
+    for (const path of ["/empty", "/unseen", "/hidden-part", "/hidden-body"]) {
       const page = await read(`${site.origin}${path}`);
       expect(page, path).toMatchObject({ outcome: "partial", text: "", reason: expect.stringContaining("no visible text") });
+    }
+    // A link nobody can see is not a link of the page.
+    expect((await read(`${site.origin}/hidden-body`)).links).toEqual([]);
+  });
+
+  it("lists links in the order the page has them, every time", async () => {
+    const expected = Array.from({ length: 12 }, (_, i) => ({ text: `Chapter ${i + 1}`, url: `${site.origin}/chapter/${i + 1}` }));
+    for (let round = 0; round < 3; round++) {
+      const page = await read(`${site.origin}/chapters`);
+      expect(page.outcome).toBe("complete");
+      expect(page.links!.map(({ text, url }) => ({ text, url }))).toEqual(expected);
+      expect(page.links!.map((link) => link.ref.split("-")[1])).toEqual(expected.map((_, i) => `l${i + 1}`));
     }
   });
 
   it("reports a cut capture as partial", async () => {
     const page = await read(`${site.origin}/long`);
     expect(page).toMatchObject({ outcome: "partial", reason: expect.stringContaining("cut") });
-    expect(page.text!.length).toBe(LIMITS.textChars);
+    expect(page.text!.length).toBe(20_000);
+
+    const label = await read(`${site.origin}/label`);
+    expect(label).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
+    expect(label.links!.map((link) => link.text)).toEqual(["n".repeat(200), "Short"]);
+
+    const many = await read(`${site.origin}/many`);
+    expect(many).toMatchObject({ outcome: "partial", reason: "the links were cut at 200" });
+    expect(many.links).toHaveLength(200);
+    expect(many.links!.at(-1)).toMatchObject({ text: "n200", url: `${site.origin}/n/200` });
   });
 
   it("reports a failing page and an unreachable origin as blocked", async () => {
@@ -538,9 +591,11 @@ describe("navvi mcp, through an MCP client", () => {
   });
 
   it("closes, and starts a new browser on the next read", async () => {
-    await read(`${site.origin}/tides`);
-    expect(await navigate({ operation: "close" })).toMatchObject({ outcome: "complete", source: `${site.origin}/tides` });
-    expect(await read(`${site.origin}/tides`)).toMatchObject({ outcome: "complete", title: "Tide table" });
+    // The page remembers a browser by its cookie, so a browser that was not ended would be welcomed back.
+    expect((await read(`${site.origin}/visit`)).text).toBe("First visit.");
+    expect((await read(`${site.origin}/visit`)).text).toBe("Welcome back.");
+    expect(await navigate({ operation: "close" })).toMatchObject({ outcome: "complete", source: `${site.origin}/visit` });
+    expect(await read(`${site.origin}/visit`)).toMatchObject({ outcome: "complete", text: "First visit." });
     expect(outsider.seen).toEqual([]);
   });
 });

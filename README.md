@@ -233,7 +233,8 @@ In an MCP client's configuration:
 | `close` | | Ends the browser. The next `read` starts a new one. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
-or takes a selector, and no tool the client does not see.
+or takes a selector, and no tool the client does not see. The server reads each
+page's text and links with one script of its own, the same for every page.
 
 **The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
 `https://example.com` does not cover `http://example.com`,
@@ -252,8 +253,8 @@ A granted name that resolves to a private address is refused too.
 
 | `outcome` | Meaning |
 |---|---|
-| `complete` | The page loaded with a success status, has visible text, and nothing it asked for was refused or cut. |
-| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant, or the text (20,000 characters) or the links (200) were cut. `reason` says which, and `refused` lists the origins. |
+| `complete` | The page loaded with a status below 400, has visible text, and nothing it asked for was refused or cut. |
+| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut. `reason` says which, and `refused` lists the origins. |
 | `denied` | The address, the link or a redirect is outside the grant. Nothing was sent there. `granted` lists what is allowed. |
 | `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. |
 
@@ -261,7 +262,9 @@ A granted name that resolves to a private address is refused too.
 `NAVVI_BROWSER=chromium`, downloaded with the same commands as in
 [Install](#install). Chromium is driven by
 [agent-browser](https://github.com/vercel-labs/agent-browser); agent-browser does
-not drive Camoufox, so Playwright reads the page there. `--headed` shows the window.
+not drive Camoufox, so Playwright reads the page there. Visible text is what the
+page's body renders, and a link is a rendered `<a href>` with an http or https
+address, in document order, in both browsers. `--headed` shows the window.
 
 **What it does not do.** It does not sign in, fill forms, click, download or
 upload. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched

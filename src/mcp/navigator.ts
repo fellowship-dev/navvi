@@ -7,11 +7,11 @@ import { isGranted, originOf, type Grant } from "./grant.js";
  * What one `navigate` call ended as. There is no fifth word and no result
  * without one.
  *
- * - `complete`: the page loaded with a success status, has visible text, and
+ * - `complete`: the page loaded with a status below 400, has visible text, and
  *   nothing it asked for was refused or cut.
  * - `partial`: the page loaded, but the capture is not the whole page: it has
  *   no visible text, some of what it asked for is outside the grant, or the
- *   text or the links were cut at the limit. `reason` says which.
+ *   text, the links or a link's text were cut at a limit. `reason` says which.
  * - `denied`: the grant refused the request before the browser was asked, or a
  *   redirect left the grant. Nothing was sent to the refused origin.
  * - `blocked`: the browser could not read the page: it did not load, it
@@ -128,7 +128,7 @@ export class Navigator {
       return this.denied(raw, "not a URL");
     }
     const source = requested.href;
-    if (requested.protocol !== "http:" && requested.protocol !== "https:") return this.denied(source, "only http and https addresses can be read");
+    if (originOf(source) === null) return this.denied(source, "only http and https addresses can be read");
     if (requested.username || requested.password) return this.denied(`${requested.origin}${requested.pathname}`, "the address carries a user name or a password");
     if (!isGranted(grant, source)) return this.denied(source, `${requested.origin} is not a granted origin`);
 
@@ -160,6 +160,7 @@ export class Navigator {
     this.observation += 1;
     const links: LinkRecord[] = [];
     let linksCut = false;
+    let labelsCut = 0;
     for (const link of capture.links) {
       if (originOf(link.url) === null) continue;
       if (links.length >= LIMITS.links) {
@@ -168,7 +169,9 @@ export class Navigator {
       }
       const ref = `p${this.observation}-l${links.length + 1}`;
       this.links.set(ref, link.url);
-      links.push({ ref, text: link.text.replace(/\s+/g, " ").trim().slice(0, LIMITS.linkTextChars), url: link.url, granted: isGranted(grant, link.url) });
+      const label = link.text.replace(/\s+/g, " ").trim();
+      if (label.length > LIMITS.linkTextChars) labelsCut += 1;
+      links.push({ ref, text: label.slice(0, LIMITS.linkTextChars), url: link.url, granted: isGranted(grant, link.url) });
     }
     const text = capture.text.trim();
     const textCut = text.length > LIMITS.textChars;
@@ -184,6 +187,7 @@ export class Navigator {
     if (refused.length > 0) reasons.push(`the page asked for ${refused.length === 1 ? "an origin" : "origins"} outside the grant, which ${refused.length === 1 ? "was" : "were"} refused`);
     if (textCut) reasons.push(`the text was cut at ${LIMITS.textChars} characters`);
     if (linksCut) reasons.push(`the links were cut at ${LIMITS.links}`);
+    if (labelsCut > 0) reasons.push(`${labelsCut === 1 ? "a link's text was" : `the text of ${labelsCut} links was`} cut at ${LIMITS.linkTextChars} characters`);
     if (capture.status === null) reasons.push("the browser did not report the page's status");
 
     return {

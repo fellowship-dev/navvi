@@ -3,9 +3,6 @@ import { z } from "zod";
 import type { Grant } from "./grant.js";
 import { OPERATIONS, OUTCOMES, type Navigator } from "./navigator.js";
 
-/** The whole tool list. A client sees every tool this server has, and this is it. */
-export const TOOL_NAMES = ["navigate"] as const;
-
 const inputSchema = {
   operation: z.enum(OPERATIONS).describe("read: open a URL and return the page. follow: open a link of the page last read, by its ref. close: end the browser."),
   url: z.string().max(2_000).optional().describe("For read: an http or https address inside a granted origin."),
@@ -39,6 +36,7 @@ function describe(grant: Grant): string {
 
 export function createMcpServer(navigator: Navigator, grant: Grant, version: string): McpServer {
   const server = new McpServer({ name: "navvi", version });
+  // The whole tool list. A client sees every tool this server has, and this is it.
   server.registerTool(
     "navigate",
     { title: "Navigate", description: describe(grant), inputSchema, outputSchema, annotations: { readOnlyHint: true, openWorldHint: true } },

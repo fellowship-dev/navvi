@@ -10,7 +10,6 @@ import { startPlaywright } from "./playwright.js";
 import { createMcpServer } from "./server.js";
 
 export { GrantError, parseGrant } from "./grant.js";
-export { TOOL_NAMES } from "./server.js";
 
 export interface McpOptions {
   allowOrigins: readonly string[];

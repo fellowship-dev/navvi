@@ -8,18 +8,20 @@ import { chromiumExecutablePath } from "../browser/launch.js";
 import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
 import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
+import { originOf } from "./grant.js";
+import { parsePageContent, READ_PAGE } from "./page.js";
 
 /**
  * Chromium, driven by the agent-browser CLI (Apache-2.0, pinned in
- * package.json). agent-browser opens the page and reads it: the title, the
- * visible text, the links of its accessibility snapshot and the requests the
- * page made. This file only starts it with the gateway as its proxy and turns
- * its JSON into a `PageCapture`.
+ * package.json). agent-browser starts the browser, opens the page and reports
+ * its address, its title and the requests it made. This file only starts it
+ * with the gateway as its proxy and turns its JSON into a `PageCapture`.
  *
- * It uses six agent-browser commands and no other: `open`, `get`, `snapshot`,
- * `batch`, `network requests` and `close`. It never calls `eval`, and nothing
- * a tool caller writes becomes a selector: the only selectors are `body`,
- * `base[href]` and the references agent-browser itself issued.
+ * It uses five agent-browser commands and no other: `open`, `get`,
+ * `network requests`, `eval` and `close`. `eval` is sent one script, the fixed
+ * one in `page.ts`, because agent-browser's own `get text` answers with hidden
+ * text when a page shows none, and its snapshot gives links in no fixed order.
+ * Nothing a tool caller writes becomes a script or a selector.
  *
  * agent-browser runs with its own empty home directory and a cleaned
  * environment, so a configuration file or a `NO_PROXY` variable on this
@@ -43,7 +45,6 @@ const CHROMIUM_ARGS = [
 const COMMAND_TIMEOUT_MS = 60_000;
 /** agent-browser closes an idle browser by itself, so one that outlives its server does not stay. */
 const IDLE_TIMEOUT = "5m";
-const MAX_LINKS = 500;
 
 interface Reply {
   success: boolean;
@@ -144,46 +145,16 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     const last = documents.at(-1);
     const shown = text(record((await one(["get", "url"])).data).url);
     // A failed load leaves Chromium on its own error page; the document it asked for is the address that matters.
-    const finalUrl = /^https?:/.test(shown) ? shown : text(last?.url) || url;
+    const finalUrl = originOf(shown) !== null ? shown : text(last?.url) || url;
     const document = [...documents].reverse().find((request) => text(request.url) === finalUrl) ?? last;
     const status = typeof document?.status === "number" ? document.status : null;
     const capture: PageCapture = { url: finalUrl, status, failure, title: "", text: "", links: [], requests: requests.map((request) => text(request.url)).filter(Boolean) };
     if (failure !== undefined) return capture;
 
     capture.title = text(record((await one(["get", "title"])).data).title);
-    const snapshot = record((await one(["snapshot"])).data);
-    // agent-browser's `get text` answers with hidden text when a page shows none, and its snapshot of
-    // such a page has no node. A page with nothing to see has no visible text, whatever its markup holds.
-    const showsSomething = /^\s*- /m.test(text(snapshot.snapshot));
-    capture.text = showsSomething ? text(record((await one(["get", "text", "body"])).data).text) : "";
-
-    const refs = record(snapshot.refs);
-    const links = Object.entries(refs)
-      // A reference is only ever written into a command in the form agent-browser issues it.
-      .filter(([ref, node]) => /^e\d+$/.test(ref) && record(node).role === "link")
-      .slice(0, MAX_LINKS);
-    if (links.length === 0) return capture;
-    // The page's own <base>, when it has one, is what its relative links are relative to.
-    let base = finalUrl;
-    if (Number(record((await one(["get", "count", "base[href]"])).data).count) > 0) {
-      try {
-        base = new URL(text(record((await one(["get", "attr", "base[href]", "href"])).data).value), finalUrl).href;
-      } catch {
-        // A <base> that is not a URL changes nothing.
-      }
-    }
-    const answers = await run(["batch", ...links.map(([ref]) => `get attr @${ref} href`)]);
-    if (!Array.isArray(answers) || answers.length !== links.length) throw new DriverError("agent-browser batch did not answer every command");
-    links.forEach(([, node], index) => {
-      const answer = answers[index];
-      const href = answer?.success ? text(record((answer as unknown as { result: unknown }).result).value) : "";
-      if (!href) return;
-      try {
-        capture.links.push({ text: text(record(node).name), url: new URL(href, base).href });
-      } catch {
-        // Not an address; not a link anyone can follow.
-      }
-    });
+    const content = parsePageContent(record((await one(["eval", READ_PAGE])).data).result);
+    capture.text = content.text;
+    capture.links = content.links;
     return capture;
   }
 
