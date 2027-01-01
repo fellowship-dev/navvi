@@ -9,12 +9,12 @@ import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaun
 import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
-import { parsePageContent, READ_PAGE } from "./page.js";
+import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
 
 /**
  * Chromium, driven by the agent-browser CLI (Apache-2.0, pinned in
  * package.json). agent-browser starts the browser, opens the page and reports
- * its address, its title and the requests it made. This file only starts it
+ * its status and the requests it made. This file only starts it
  * with the gateway as its proxy and turns its JSON into a `PageCapture`.
  *
  * It uses five agent-browser commands and no other: `open`, `get`,
@@ -134,28 +134,47 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     throw new DriverError(`Chromium did not start behind the gateway, so nothing was opened: ${canary.error ?? "the gateway's page did not load"}`);
   }
 
+  /** The requests agent-browser recorded since they were last cleared. */
+  async function recorded(): Promise<Array<Record<string, unknown>>> {
+    const asked = record((await one(["network", "requests"])).data).requests;
+    return Array.isArray(asked) ? asked.map(record) : [];
+  }
+
   async function read(url: string): Promise<PageCapture> {
     await one(["network", "requests", "--clear"]);
     const opened = await one(["open", url]);
-    const failure = opened.success ? undefined : (opened.error ?? "the page did not load");
-
-    const asked = record((await one(["network", "requests"])).data).requests;
-    const requests = Array.isArray(asked) ? asked.map(record) : [];
-    const documents = requests.filter((request) => request.resourceType === "Document");
-    const last = documents.at(-1);
-    const shown = text(record((await one(["get", "url"])).data).url);
-    // A failed load leaves Chromium on its own error page; the document it asked for is the address that matters.
-    const finalUrl = originOf(shown) !== null ? shown : text(last?.url) || url;
-    const document = [...documents].reverse().find((request) => text(request.url) === finalUrl) ?? last;
-    const status = typeof document?.status === "number" ? document.status : null;
-    const capture: PageCapture = { url: finalUrl, status, failure, title: "", text: "", links: [], requests: requests.map((request) => text(request.url)).filter(Boolean) };
-    if (failure !== undefined) return capture;
-
-    capture.title = text(record((await one(["get", "title"])).data).title);
+    if (!opened.success) {
+      const requests = await recorded();
+      const shown = text(record((await one(["get", "url"])).data).url);
+      // A failed load leaves Chromium on its own error page; the document it asked for is the address that matters.
+      const last = requests.filter((request) => request.resourceType === "Document").at(-1);
+      return {
+        url: originOf(shown) !== null ? shown : text(last?.url) || url,
+        status: null,
+        failure: opened.error ?? "the page did not load",
+        title: "",
+        text: "",
+        links: [],
+        requests: requests.map((request) => text(request.url)).filter(Boolean),
+      };
+    }
+    // One evaluation gives the address, the title, the text and the links, so they are of one document.
     const content = parsePageContent(record((await one(["eval", READ_PAGE])).data).result);
-    capture.text = content.text;
-    capture.links = content.links;
-    return capture;
+    // Asked for after the text was taken, so the list covers the whole read.
+    const requests = await recorded();
+    const shown = originOf(content.url) !== null ? content.url : text(record((await one(["get", "url"])).data).url);
+    // The status is the one of the document that was read, or it is not known.
+    const document = requests.filter((request) => request.resourceType === "Document" && withoutFragment(text(request.url)) === withoutFragment(shown)).at(-1);
+    return {
+      url: shown || url,
+      status: typeof document?.status === "number" ? document.status : null,
+      title: content.title,
+      text: content.text,
+      textCut: content.textCut,
+      links: content.links,
+      linksCut: content.linksCut,
+      requests: requests.map((request) => text(request.url)).filter(Boolean),
+    };
   }
 
   return { browser: "chromium", name: "agent-browser", read, close };

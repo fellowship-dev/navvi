@@ -4,7 +4,7 @@ import { missingBrowserMessage, type BrowserPins } from "../browser/relaunch.js"
 import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
-import { parsePageContent, READ_PAGE } from "./page.js";
+import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
 
 /**
  * Camoufox, driven by the Playwright this package already pins. agent-browser
@@ -14,7 +14,34 @@ import { parsePageContent, READ_PAGE } from "./page.js";
  */
 
 const NAVIGATION_TIMEOUT_MS = 45_000;
-const INTERRUPTED_ATTEMPTS = 3;
+export const INTERRUPTED_ATTEMPTS = 3;
+
+export interface Opened {
+  /** What the document answered with; null when the browser gave no response. */
+  response: { url: string; status: number } | null;
+  /** Why the page did not load; undefined when it did. */
+  failure?: string;
+}
+
+/**
+ * Opens a page, asking again when Firefox drops the navigation. A page that was
+ * redirected out of the grant can still be finishing that navigation when the
+ * next read starts, and the new one is then "interrupted by another
+ * navigation". Three attempts at most; after the last the read has failed, and
+ * any other failure is not asked again.
+ */
+export async function openWithRetry(open: () => Promise<Opened["response"]>): Promise<Opened> {
+  let failure = "";
+  for (let attempt = 1; attempt <= INTERRUPTED_ATTEMPTS; attempt++) {
+    try {
+      return { response: await open() };
+    } catch (error) {
+      failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
+      if (!/interrupted by another navigation/.test(failure)) break;
+    }
+  }
+  return { response: null, failure };
+}
 
 export async function startPlaywright(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
   let launched: LaunchedBrowser;
@@ -43,32 +70,31 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   page.on("websocket", (socket) => requests.push(socket.url()));
 
   async function read(url: string): Promise<PageCapture> {
-    let status: number | null = null;
-    let failure: string | undefined;
-    // A page that was redirected out of the grant can still be finishing that navigation when the next
-    // read starts, and Firefox then drops the new one. The read asks again, three times at most.
-    for (let attempt = 1; attempt <= INTERRUPTED_ATTEMPTS; attempt++) {
-      requests.length = 0;
-      lastDocument = undefined;
-      status = null;
-      failure = undefined;
-      try {
-        const response = await page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
-        status = response?.status() ?? null;
-      } catch (error) {
-        failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
-      }
-      if (failure === undefined || !/interrupted by another navigation/.test(failure)) break;
+    // Cleared once for the read, not for each attempt: what an interrupted attempt asked for stays in the result.
+    requests.length = 0;
+    lastDocument = undefined;
+    const opened = await openWithRetry(async () => {
+      const response = await page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
+      return response === null ? null : { url: response.url(), status: response.status() };
+    });
+    if (opened.failure !== undefined) {
+      return { url: lastDocument ?? url, status: null, failure: opened.failure, title: "", text: "", links: [], requests: [...requests] };
     }
-    const shown = page.url();
-    const capture: PageCapture = { url: failure === undefined && originOf(shown) !== null ? shown : (lastDocument ?? url), status, failure, title: "", text: "", links: [], requests: [...requests] };
-    if (failure !== undefined) return capture;
-    capture.title = await page.title();
+    // One evaluation gives the address, the title, the text and the links, so they are of one document.
     const content = parsePageContent(await page.evaluate(READ_PAGE));
-    capture.text = content.text;
-    capture.links = content.links;
-    capture.requests = [...requests];
-    return capture;
+    const shown = originOf(content.url) !== null ? content.url : page.url();
+    // The status is the one of the document that was read, or it is not known.
+    const answered = opened.response !== null && withoutFragment(opened.response.url) === withoutFragment(shown);
+    return {
+      url: originOf(shown) !== null ? shown : (lastDocument ?? url),
+      status: answered ? opened.response!.status : null,
+      title: content.title,
+      text: content.text,
+      textCut: content.textCut,
+      links: content.links,
+      linksCut: content.linksCut,
+      requests: [...requests],
+    };
   }
 
   return { browser: "camoufox", name: "playwright", read, close: () => launched.close() };

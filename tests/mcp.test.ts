@@ -12,6 +12,8 @@ import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/drive
 import { CANARY_TITLE, CANARY_URL, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
+import { parsePageContent } from "../src/mcp/page.js";
+import { INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
 
 /**
  * The MCP server, from the outside: a real MCP client starts `navvi mcp` over
@@ -98,6 +100,11 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, '<!doctype html><html><head><title>Hidden body</title></head><body style="display:none">Hidden sentence. <a href="/tides">A link nobody sees</a></body></html>');
     case "/label":
       return send(200, html("Label", `<p>One link has a very long name.</p><a href="/tides">${"n".repeat(240)}</a> <a href="/">Short</a>`));
+    case "/boundary":
+      // The character after each limit is a space, and more follows it.
+      return send(200, html("Boundary", `<p>${"x".repeat(20_000)} and more words after the limit</p>`));
+    case "/boundary-label":
+      return send(200, html("Boundary label", `<p>One link's name runs past the limit at a space.</p><a href="/tides">${"n".repeat(200)} and more</a>`));
     case "/chapters":
       return send(200, html("Chapters", `<h1>Chapters</h1><ol>${Array.from({ length: 12 }, (_, i) => `<li><a href="/chapter/${i + 1}">Chapter ${i + 1}</a></li>`).join("")}</ol>`));
     case "/many":
@@ -328,6 +335,11 @@ describe("the navigator's outcomes", () => {
       "https://a.example/many": { links: Array.from({ length: LIMITS.links + 1 }, (_, i) => ({ text: `l${i}`, url: `https://a.example/${i}` })) },
       "https://a.example/label": { links: [{ text: "n".repeat(LIMITS.linkTextChars + 1), url: "https://a.example/a" }, { text: "n".repeat(LIMITS.linkTextChars), url: "https://a.example/b" }] },
       "https://a.example/multiple": { status: 300 },
+      // A driver that cut says so; what is left is inside the limit and tells nothing.
+      "https://a.example/cut-text": { text: "x".repeat(LIMITS.textChars), textCut: true },
+      "https://a.example/cut-links": { links: [{ text: "one", url: "https://a.example/1" }], linksCut: true },
+      "https://a.example/cut-label": { links: [{ text: "n".repeat(LIMITS.linkTextChars), url: "https://a.example/1", cut: true }] },
+      "https://a.example/at-limits": { text: "x".repeat(LIMITS.textChars), links: Array.from({ length: LIMITS.links }, (_, i) => ({ text: "n".repeat(LIMITS.linkTextChars), url: `https://a.example/${i}` })) },
     });
     expect(await read(navigator, "https://a.example/ok")).toMatchObject({ outcome: "complete", source: "https://a.example/ok", status: 200, text: "some text" });
     expect((await read(navigator, "https://a.example/ok")).reason).toBeUndefined();
@@ -343,6 +355,11 @@ describe("the navigator's outcomes", () => {
     const label = await read(navigator, "https://a.example/label");
     expect(label).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
     expect(label.links!.map((link) => link.text.length)).toEqual([200, 200]);
+    expect(await read(navigator, "https://a.example/cut-text")).toMatchObject({ outcome: "partial", reason: "the text was cut at 20000 characters" });
+    expect(await read(navigator, "https://a.example/cut-links")).toMatchObject({ outcome: "partial", reason: "the links were cut at 200" });
+    expect(await read(navigator, "https://a.example/cut-label")).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
+    // Exactly at every limit, nothing was cut.
+    expect(await read(navigator, "https://a.example/at-limits")).toMatchObject({ outcome: "complete" });
     // Any status below 400 is an answer; the page's text is what it is judged on.
     expect(await read(navigator, "https://a.example/multiple")).toMatchObject({ outcome: "complete", status: 300 });
   });
@@ -390,6 +407,66 @@ describe("the navigator's outcomes", () => {
     expect(await navigator.navigate({ operation: "follow" })).toMatchObject({ outcome: "denied" });
     expect(await navigator.navigate({ operation: "read" })).toMatchObject({ outcome: "denied" });
     expect(asked).toEqual(["https://a.example/", "https://a.example/in"]);
+  });
+});
+
+// ------------------------------------------------- the page script's answer
+
+describe("what the page script says", () => {
+  it("is read as data, whatever shape it has", () => {
+    const empty = { url: "", title: "", text: "", textCut: false, links: [], linksCut: false };
+    for (const answer of [undefined, null, 7, "not json", "[1,2]", '"text"', { text: 7, links: "x", textCut: "yes" }]) expect(parsePageContent(answer), String(answer)).toEqual(empty);
+    expect(parsePageContent(JSON.stringify({ url: "https://a.example/", title: "T", text: "words", textCut: true, linksCut: true, links: [{ text: "in", url: "https://a.example/in", cut: true }, { text: 1, url: "x" }, null, { text: "no cut said", url: "https://a.example/b" }] }))).toEqual({
+      url: "https://a.example/",
+      title: "T",
+      text: "words",
+      textCut: true,
+      linksCut: true,
+      links: [{ text: "in", url: "https://a.example/in", cut: true }, { text: "no cut said", url: "https://a.example/b", cut: false }],
+    });
+  });
+});
+
+// ------------------------------------------------ an interrupted navigation
+
+describe("opening a page in Camoufox", () => {
+  const interrupted = () => new Error('page.goto: Navigation to "http://a/" is interrupted by another navigation to "http://b/"\nCall log:');
+  const answer = { url: "http://a/", status: 200 };
+
+  it("asks again after an interrupted navigation, and gives the answer it then gets", async () => {
+    let calls = 0;
+    const opened = await openWithRetry(async () => {
+      calls += 1;
+      if (calls < 3) throw interrupted();
+      return answer;
+    });
+    expect(opened).toEqual({ response: answer });
+    expect(calls).toBe(3);
+  });
+
+  it("gives up after three attempts, with the failure", async () => {
+    let calls = 0;
+    const opened = await openWithRetry(async () => {
+      calls += 1;
+      throw interrupted();
+    });
+    expect(calls).toBe(3);
+    expect(INTERRUPTED_ATTEMPTS).toBe(3);
+    expect(opened).toEqual({ response: null, failure: 'page.goto: Navigation to "http://a/" is interrupted by another navigation to "http://b/"' });
+  });
+
+  it("does not ask again after any other failure", async () => {
+    let calls = 0;
+    const opened = await openWithRetry(async () => {
+      calls += 1;
+      throw new Error("page.goto: NS_ERROR_CONNECTION_REFUSED");
+    });
+    expect(calls).toBe(1);
+    expect(opened).toEqual({ response: null, failure: "page.goto: NS_ERROR_CONNECTION_REFUSED" });
+  });
+
+  it("passes on a page that gave no response", async () => {
+    expect(await openWithRetry(async () => null)).toEqual({ response: null });
   });
 });
 
@@ -568,6 +645,13 @@ describe("navvi mcp, through an MCP client", () => {
     expect(label).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
     expect(label.links!.map((link) => link.text)).toEqual(["n".repeat(200), "Short"]);
 
+    // A cut that falls on a space is still a cut.
+    const boundary = await read(`${site.origin}/boundary`);
+    expect(boundary).toMatchObject({ outcome: "partial", reason: "the text was cut at 20000 characters", text: "x".repeat(20_000) });
+    const boundaryLabel = await read(`${site.origin}/boundary-label`);
+    expect(boundaryLabel).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
+    expect(boundaryLabel.links![0]!.text).toBe("n".repeat(200));
+
     const many = await read(`${site.origin}/many`);
     expect(many).toMatchObject({ outcome: "partial", reason: "the links were cut at 200" });
     expect(many.links).toHaveLength(200);
@@ -582,7 +666,12 @@ describe("navvi mcp, through an MCP client", () => {
   });
 
   it("holds a service worker to the grant too", async () => {
-    await read(`${site.origin}/worker`);
+    const page = await read(`${site.origin}/worker`);
+    // The page itself asked for nothing outside the grant. Whether the browser reports the worker's request
+    // as the page's differs, so the result is complete, or partial naming the refused origin, and nothing else.
+    expect(page).toMatchObject({ source: `${site.origin}/worker`, title: "Worker" });
+    if (page.outcome === "partial") expect(page.refused).toEqual([outsider.origin]);
+    else expect(page).toMatchObject({ outcome: "complete" });
     for (let waited = 0; waited < 10_000 && !site.seen.includes("GET /worker-ran"); waited += 250) await settle(250);
     // The worker ran and reached its own origin, so its other request was made as well, and stopped.
     expect(site.seen).toContain("GET /worker-ran");

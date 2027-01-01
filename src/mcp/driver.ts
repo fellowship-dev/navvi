@@ -4,16 +4,20 @@ import type { BrowserName } from "../input/schema.js";
 export interface PageCapture {
   /** The address of the document the browser ended on, after any redirect. */
   url: string;
-  /** The HTTP status of that document; null when the browser could not say. */
+  /** The HTTP status of that document; null when the browser could not say, or reported it for another document. */
   status: number | null;
   /** Why the browser could not load the page, in its own words; undefined when it loaded. */
   failure?: string | undefined;
   title: string;
   /** The text a person would see. */
   text: string;
-  /** Links in the order the page gives them, each with its address resolved against the page. */
-  links: Array<{ text: string; url: string }>;
-  /** Every address the page asked for while it loaded, the document included. */
+  /** Links in the order the page gives them, each with its address resolved against the page. `cut` when the driver shortened the text. */
+  links: Array<{ text: string; url: string; cut?: boolean }>;
+  /** True when the driver left text out at its limit. */
+  textCut?: boolean;
+  /** True when the driver left links out at its limit. */
+  linksCut?: boolean;
+  /** Every address the page and its frames asked for from the start of the read until its text was taken, the document included. */
   requests: string[];
 }
 

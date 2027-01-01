@@ -7,8 +7,10 @@ import { isGranted, originOf, type Grant } from "./grant.js";
  * What one `navigate` call ended as. There is no fifth word and no result
  * without one.
  *
- * - `complete`: the page loaded with a status below 400, has visible text, and
- *   nothing it asked for was refused or cut.
+ * - `complete`: the page loaded with a status below 400, has visible text,
+ *   nothing was cut, and no request the page or its frames made while it was
+ *   read was refused. A worker's requests are held to the grant by the gateway
+ *   but are not part of what a driver reports.
  * - `partial`: the page loaded, but the capture is not the whole page: it has
  *   no visible text, some of what it asked for is outside the grant, or the
  *   text, the links or a link's text were cut at a limit. `reason` says which.
@@ -159,7 +161,7 @@ export class Navigator {
 
     this.observation += 1;
     const links: LinkRecord[] = [];
-    let linksCut = false;
+    let linksCut = capture.linksCut === true;
     let labelsCut = 0;
     for (const link of capture.links) {
       if (originOf(link.url) === null) continue;
@@ -170,11 +172,12 @@ export class Navigator {
       const ref = `p${this.observation}-l${links.length + 1}`;
       this.links.set(ref, link.url);
       const label = link.text.replace(/\s+/g, " ").trim();
-      if (label.length > LIMITS.linkTextChars) labelsCut += 1;
+      if (link.cut === true || label.length > LIMITS.linkTextChars) labelsCut += 1;
       links.push({ ref, text: label.slice(0, LIMITS.linkTextChars), url: link.url, granted: isGranted(grant, link.url) });
     }
     const text = capture.text.trim();
-    const textCut = text.length > LIMITS.textChars;
+    // The driver says when it cut; a length over the limit says so for a driver that did not.
+    const textCut = capture.textCut === true || text.length > LIMITS.textChars;
     // A WebSocket is held to the origin it would reach over http.
     const asked = capture.requests.map((url) => url.replace(/^ws(s?):/i, "http$1:"));
     const refused = [...new Set(asked.flatMap((url) => {
@@ -197,7 +200,7 @@ export class Navigator {
       ...(reasons.length > 0 ? { reason: reasons.join("; ") } : {}),
       ...(capture.status !== null ? { status: capture.status } : {}),
       title: capture.title,
-      text: textCut ? text.slice(0, LIMITS.textChars) : text,
+      text: text.slice(0, LIMITS.textChars),
       links,
       ...(refused.length > 0 ? { refused, granted: [...grant.origins] } : {}),
       ...by,
