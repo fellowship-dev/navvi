@@ -1,8 +1,8 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { browserPins } from "../bin/cli.js";
 import { browserDownloadCommand, missingBrowser, missingBrowserMessage } from "../src/browser/relaunch.js";
 
@@ -92,28 +92,36 @@ describe("a missing browser names its download command", () => {
  * process before navvi's line was printed.
  */
 describe("a missing Camoufox is found without the network", () => {
-  const dirs: string[] = [];
+  // camoufox-js reads CAMOUFOX_INSTALL_DIR once per process, so the cases share one directory and refill it.
+  let parent: string;
+  let dir: string;
+
+  beforeAll(() => {
+    parent = mkdtempSync(join(tmpdir(), "navvi-no-camoufox-"));
+    dir = join(parent, "camoufox");
+  });
+
+  beforeEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    vi.stubEnv("CAMOUFOX_INSTALL_DIR", dir);
+    vi.stubEnv("NAVVI_CAMOUFOX_PATH", "");
+    vi.stubEnv("APIFY_DEFAULT_BROWSER_PATH", "");
+  });
 
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
-    vi.resetModules();
-    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
-  /** The launch error for an install directory in the given state, with every request refused. */
-  async function launchError(prepare: (dir: string) => void) {
-    const dir = mkdtempSync(join(tmpdir(), "navvi-no-camoufox-"));
-    dirs.push(dir);
-    prepare(dir);
+  afterAll(() => {
+    rmSync(parent, { recursive: true, force: true });
+  });
+
+  /** The launch error for the install directory as it is now, with every request refused. */
+  async function launchError() {
     // What GitHub answers a caller over its rate limit. camoufox-js gives up on it at once.
     const request = vi.fn(async () => new Response("rate limited", { status: 403 }));
     vi.stubGlobal("fetch", request);
-    vi.stubEnv("CAMOUFOX_INSTALL_DIR", dir);
-    vi.stubEnv("NAVVI_CAMOUFOX_PATH", "");
-    vi.stubEnv("APIFY_DEFAULT_BROWSER_PATH", "");
-    // camoufox-js reads its install directory once, when it is first imported.
-    vi.resetModules();
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown) => unhandled.push(reason);
     process.on("unhandledRejection", onUnhandled);
@@ -131,11 +139,26 @@ describe("a missing Camoufox is found without the network", () => {
     }
   }
 
-  it.each([
-    ["an empty install directory", () => {}],
-    ["a directory without its version file", (dir: string) => writeFileSync(join(dir, "leftover.zip"), "")],
-  ])("%s: the download command, no request and no stray error", async (_state, prepare) => {
-    const { error, request, unhandled } = await launchError(prepare);
+  type State = [name: string, prepare: (dir: string) => void, sentence: (dir: string) => string];
+  const notFound = (dir: string) => `Camoufox executable not found at ${dir}`;
+  const STATES: State[] = [
+    ["no install directory", () => {}, notFound],
+    ["an empty install directory", (dir) => mkdirSync(dir), notFound],
+    [
+      "a directory without its version file",
+      (dir) => {
+        mkdirSync(dir);
+        writeFileSync(join(dir, "leftover.zip"), "");
+      },
+      (dir) => `Version information not found at ${join(dir, "version.json")}. Please run \`camoufox fetch\` to install.`,
+    ],
+  ];
+
+  it.each(STATES)("%s: the download command, no request and no stray error", async (_name, prepare, sentence) => {
+    prepare(dir);
+    const { error, request, unhandled } = await launchError();
+    // The sentence and its path show that camoufox-js looked at this directory in this state.
+    expect(error instanceof Error ? error.message : error).toBe(sentence(dir));
     expect(missingBrowserMessage(error, pins)).toBe(CAMOUFOX_MESSAGE);
     expect(request).not.toHaveBeenCalled();
     expect(unhandled).toEqual([]);

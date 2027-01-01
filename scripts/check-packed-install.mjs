@@ -4,8 +4,8 @@
 //   node scripts/check-packed-install.mjs [path/to/navvi.tgz]
 // Needs `npm run build` first and the network: npm's registry and both browser
 // downloads. The browsers go to a temporary directory. No model is called.
-// The run before each download gets no network: it has to name the download
-// command by itself.
+// In the run before each download every `fetch` is refused: finding that the
+// browser is missing must not need one.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";

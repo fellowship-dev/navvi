@@ -133,7 +133,7 @@ One compiler, Jev first.
   camoufox-js started a download in the background. Offline, or over GitHub's
   limit for callers without a token, its failed release lookup ended the run
   with a stack trace before navvi's line. Navvi now checks the install
-  directory first and makes no request.
+  directory first, so finding that the browser is missing needs no request.
 - **Release.** `npm publish` builds first, so `dist/` cannot ship stale.
 - **Docs and demos.** New README; `docs/decisions-race.gif` (the same 19 real
   navigation decisions: Jev 3.6× faster than Haiku over the API, 8–11× faster than
