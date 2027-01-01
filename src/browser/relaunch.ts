@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { chromium } from "playwright";
+import type { BrowserName } from "../input/schema.js";
 
 /**
  * U16: instrumentation for the Apify browser-relaunch failure.
@@ -264,7 +265,7 @@ export interface BrowserPins {
  * outside a project `npx` resolves the newest release, and that release
  * downloads a browser build the pinned package does not look for.
  */
-export function browserDownloadCommand(browser: "camoufox" | "chromium", pins: BrowserPins): string {
+export function browserDownloadCommand(browser: BrowserName, pins: BrowserPins): string {
   return browser === "camoufox" ? `npx camoufox-js@${pins.camoufox} fetch` : `npx playwright@${pins.playwright} install chromium`;
 }
 
@@ -274,7 +275,7 @@ export function browserDownloadCommand(browser: "camoufox" | "chromium", pins: B
  * 1.60.0 throw and the directory Playwright keeps Chromium in, so a path or a
  * file name that merely contains a browser's name is not taken for one.
  */
-export function missingBrowser(error: unknown): "camoufox" | "chromium" | undefined {
+export function missingBrowser(error: unknown): BrowserName | undefined {
   for (const line of causeChain(error)) {
     if (/Version information not found at .+ Please run `camoufox fetch` to install/.test(line)) return "camoufox";
     if (/Executable doesn't exist at .*[\\/]chromium(?:_headless_shell)?-\d+[\\/]/.test(line)) return "chromium";

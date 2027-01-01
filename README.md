@@ -91,7 +91,7 @@ navvi "Extract the book title, price and availability" \
 `export NAVVI_BROWSER=chromium` makes the same choice for every run in that shell. Keep the
 versions in both download commands: without one, `npx` takes the newest release,
 and navvi does not look for the browser build that release downloads. When the
-browser is missing, navvi stops with one line that names the command to run.
+browser is missing, navvi's error is one line that names the pinned download command.
 
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
