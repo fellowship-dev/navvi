@@ -4,7 +4,7 @@ import type { PlaywrightCrawlerOptions } from "crawlee";
 import { chromium, type Browser, type BrowserContext, type LaunchOptions } from "playwright";
 import type { BrowserName } from "../input/schema.js";
 import { installSnapshot } from "./snapshot.js";
-import { resolveRelaunchKnobs, type LaunchCounter, type RelaunchKnobs } from "./relaunch.js";
+import { missingBrowser, resolveRelaunchKnobs, type LaunchCounter, type RelaunchKnobs } from "./relaunch.js";
 
 export interface LaunchSpec {
   browser: BrowserName;
@@ -45,12 +45,32 @@ export function profileDir(spec: LaunchSpec): string | undefined {
 async function camoufoxLaunchOptions(spec: { headed?: boolean | undefined; proxyUrl?: string | undefined }): Promise<LaunchOptions> {
   const { launchOptions } = await import("camoufox-js");
   const executable = process.env.NAVVI_CAMOUFOX_PATH || process.env.APIFY_DEFAULT_BROWSER_PATH;
+  if (!executable) await requireCamoufoxDownloaded();
   return (await launchOptions({
     headless: !spec.headed,
     proxy: spec.proxyUrl,
     geoip: false,
     ...(executable ? { executable_path: executable } : {}),
   })) as LaunchOptions;
+}
+
+/**
+ * Ends a run whose Camoufox was never downloaded before camoufox-js builds its
+ * launch options. Left to itself camoufox-js starts a download there without
+ * waiting for it. The run still ends on the missing browser, but when the
+ * release lookup is refused (no network, or GitHub's limit for callers without
+ * a token) the lookup's own error can end the process first, with a stack
+ * trace in place of the download command. `camoufoxPath(false)` is
+ * camoufox-js's check of its install directory and makes no request. Every
+ * other answer, an outdated download included, is left to the launch.
+ */
+async function requireCamoufoxDownloaded(): Promise<void> {
+  const { camoufoxPath } = await import("camoufox-js/dist/pkgman.js");
+  try {
+    camoufoxPath(false);
+  } catch (error) {
+    if (missingBrowser(error) === "camoufox") throw error;
+  }
 }
 
 /**
