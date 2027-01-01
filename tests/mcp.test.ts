@@ -367,7 +367,12 @@ describe("a name that never resolves", () => {
     const local = await listen(pages);
     const port = new URL(local.origin).port;
     const parts = `http://parts.example:${port}`;
-    const grant = parseGrant([local.origin, parts], ["127.0.0.1"]);
+    // parts.example may resolve to loopback here, so only the time limit stands between a late answer and a connection.
+    const grant = parseGrant([local.origin, parts], ["127.0.0.1", "parts.example"]);
+    const prompt = await startGateway(grant, async () => ["127.0.0.1"], 200);
+    expect((await viaGateway(prompt, `${parts}/tides`)).status).toBe(200);
+    await prompt.close();
+    expect(local.seen).toEqual(["GET /tides"]);
     let arrived: () => void = () => undefined;
     const lookupStarted = new Promise<void>((done) => (arrived = done));
     let answer: (addresses: string[]) => void = () => undefined;
@@ -406,7 +411,7 @@ describe("a name that never resolves", () => {
     // The answer comes after all: nothing is connected for it.
     answer(["127.0.0.1"]);
     await settle(100);
-    expect(local.seen).toEqual([]);
+    expect(local.seen).toEqual(["GET /tides"]);
     expect(RESOLVE_TIMEOUT_MS).toBe(10_000);
     await stalled.close();
     await local.close();
