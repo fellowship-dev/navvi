@@ -15,7 +15,7 @@ import { parsePageContent, READ_PAGE, withoutFragment, type PageContent } from "
 
 const NAVIGATION_TIMEOUT_MS = 45_000;
 export const INTERRUPTED_ATTEMPTS = 3;
-/** How long the address a page sent the tab to may take to answer before the read goes on without it. */
+/** How long the address a page sent the tab to may take to answer before the read goes on without it. Each attempt to take the text waits this long at most. */
 const SENT_ON_TIMEOUT_MS = 5_000;
 /** How long the browser may take to answer with the page's text. A tab that is between two documents does not answer. */
 const CAPTURE_TIMEOUT_MS = 5_000;
@@ -75,6 +75,8 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   let sentOn: Request | undefined;
   /** The document the tab was showing when the page sent it on. */
   let sentFrom: string | undefined;
+  /** The last request of that navigation: `sentOn` itself, or the last redirect after it. Its answer is the document's. */
+  let sentOnLast: Request | undefined;
   let onSentOn: () => void = () => undefined;
   page.on("request", (request) => {
     requests.push(request.url());
@@ -82,8 +84,12 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
       // A redirect continues the navigation before it; anything else after the first document is a new one.
       if (documents.length > 0 && request.redirectedFrom() === null) {
         sentOn = request;
+        sentOnLast = request;
         sentFrom = documents.at(-1);
         onSentOn();
+      } else if (sentOn !== undefined) {
+        // A redirect of the navigation the page started: the document is the answer to its last request.
+        sentOnLast = request;
       }
       lastDocument = request.url();
       documents.push(request.url());
@@ -98,6 +104,7 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     const opened = await openWithRetry(async () => {
       documents.length = 0;
       sentOn = undefined;
+      sentOnLast = undefined;
       sentFrom = undefined;
       const left = new Promise<null>((done) => (onSentOn = () => done(null)));
       // A page that sends the tab on while it loads never finishes loading: the read goes on with where it was sent.
@@ -112,12 +119,35 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     let failure = "";
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
     let sentOnAnswer: Opened["response"] = null;
+    /** Resolves with null when the work fails or takes longer than the limit. */
+    const within = async <T>(work: Promise<T>, limitMs: number): Promise<T | null> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        return await Promise.race([work.catch(() => null), new Promise<null>((done) => (timer = setTimeout(() => done(null), limitMs)))]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
       // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
       await options.quiet();
       if (sentOn !== undefined) {
-        // The page sent the tab on: the answer to that request says where the tab is, so it is waited for, within a limit.
-        const answer = await Promise.race([sentOn.response().catch(() => null), new Promise<null>((done) => setTimeout(() => done(null), SENT_ON_TIMEOUT_MS))]);
+        // The page sent the tab on: the answer to that request says the tab is on its way, so it is waited for, within a limit.
+        await within(sentOn.response(), SENT_ON_TIMEOUT_MS);
+        const from = sentFrom === undefined ? undefined : withoutFragment(sentFrom);
+        if (from !== undefined && withoutFragment(sentOn.url()) !== from) {
+          // The text is taken from the page the tab was sent to once that page has loaded, as it is from a page that was asked for.
+          const loaded = await within(
+            page.waitForURL((address) => withoutFragment(address.href) !== from, { waitUntil: "load", timeout: SENT_ON_TIMEOUT_MS }).then(() => true),
+            SENT_ON_TIMEOUT_MS + 1_000,
+          );
+          if (loaded !== true) {
+            failure = "the page sent the tab to another address, and that address had not loaded";
+            continue;
+          }
+        }
+        // After redirects the document is the answer to the last request of the navigation, not to the first.
+        const answer = await within((sentOnLast ?? sentOn).response(), SENT_ON_TIMEOUT_MS);
         sentOnAnswer = answer === null ? null : { url: answer.url(), status: answer.status() };
         await options.quiet();
       }

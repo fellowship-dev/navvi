@@ -10,7 +10,8 @@ One compiler, Jev first.
   route is a proxy inside the server, which answers every request to another
   origin itself. Every result says `complete`, `partial`, `denied` or
   `blocked`. A page is read once the browser has asked for nothing new for half
-  a second, so what it asks another origin for as it loads is in the result. An
+  a second, or after three seconds when it keeps asking, so what it asks
+  another origin for as it loads is in the result. An
   input field the tool does not have is an input error. Chromium is driven by agent-browser 0.45.1 (Apache-2.0), Camoufox
   by Playwright; the server is built on `@modelcontextprotocol/sdk` 1.32.3 (MIT).
 - **One compile core.** `navvi "<prompt>" <url>` and `navvi make` now compile a

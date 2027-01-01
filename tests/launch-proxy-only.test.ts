@@ -39,5 +39,11 @@ describe("a proxy-only Camoufox", () => {
     expect(asked).toHaveLength(1);
     expect(asked[0]).not.toHaveProperty("exclude_addons");
     expect(options.firefoxUserPrefs).toEqual({ "an.existing.pref": 1 });
+    // A crawl through a proxy is not proxy-only either.
+    asked.length = 0;
+    const proxied = await camoufoxLaunchOptions({ headed: false, proxyUrl: "http://127.0.0.1:9" });
+    expect(asked[0]).toMatchObject({ proxy: "http://127.0.0.1:9" });
+    expect(asked[0]).not.toHaveProperty("exclude_addons");
+    expect(proxied.firefoxUserPrefs).toEqual({ "an.existing.pref": 1 });
   });
 });

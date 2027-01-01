@@ -145,6 +145,21 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, html("Refresh inside", "<h1>Refresh inside</h1><p>This page sends the tab to another page of its own origin.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/tides">'));
     case "/sub-inside-broken":
       return send(200, html("Location inside", '<h1>Location inside</h1><p>This page sends the tab to a page of its own origin that fails.</p><script>location.href = "/broken";</script>'));
+    case "/sub-hops":
+      // The tab is sent to an address that redirects before it answers.
+      return send(200, html("Refresh to a redirect", "<h1>Refresh to a redirect</h1><p>This page sends the tab to an address that redirects.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/hops">'));
+    case "/sub-hops-broken":
+      return send(200, html("Location to a redirect", '<h1>Location to a redirect</h1><p>This page sends the tab to an address that redirects to a page that fails.</p><script>location.href = "/hops-broken";</script>'));
+    case "/hops-broken":
+      return send(302, "", { location: "/broken" });
+    case "/sub-slow":
+      // The tab is sent to a page that shows its text at once and finishes loading two seconds later.
+      return send(200, html("Refresh to a slow page", "<h1>Refresh to a slow page</h1><p>This page sends the tab to a page that loads slowly.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/slow">'));
+    case "/slow":
+      return send(200, html("Slow page", '<h1>Slow page</h1><p>This page fetches from another origin when its last script arrives.</p><script src="/slow.js"></script>'));
+    case "/slow.js":
+      setTimeout(() => void (res.destroyed || send(200, `fetch("${out}/from-slow").catch(() => {});`, { "content-type": "text/javascript" })), 2_000);
+      return;
     case "/worker":
       // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">
@@ -934,8 +949,8 @@ describe("navvi mcp, through an MCP client", () => {
 
   it("holds a service worker to the grant too", async () => {
     const page = await read(`${site.origin}/worker`);
-    // The page itself asked for nothing outside the grant; its worker did, while the page was loading. Whether
-    // the browser reports the worker's request as the page's differs: WORKER_OUTCOME says what each does today.
+    // The page itself asked for nothing outside the grant; its worker did, while the page was loading. Neither
+    // browser reports the worker's request as the page's today: WORKER_OUTCOME says what each does.
     expect(page).toMatchObject({ source: `${site.origin}/worker`, title: "Worker", outcome: WORKER_OUTCOME[browser] });
     expect(page.refused).toEqual(WORKER_OUTCOME[browser] === "partial" ? [outsider.origin] : undefined);
     // The worker ran and reached its own origin after its other request was stopped.
@@ -981,6 +996,25 @@ describe("navvi mcp, through an MCP client", () => {
     await settle(500);
     expect(outsider.seen).toEqual([]);
   }, 300_000);
+
+  it.runIf(browser === "camoufox")("gives the status of the page at the end of a redirect, when a page sent the tab to the redirect", async () => {
+    const moved = await read(`${site.origin}/sub-hops`);
+    expect(moved).toMatchObject({ outcome: "complete", status: 200, source: `${site.origin}/sub-hops`, url: `${site.origin}/tides`, title: "Tide table" });
+    expect(moved.text).toContain("High water at noon.");
+    const failing = await read(`${site.origin}/sub-hops-broken`);
+    expect(failing).toMatchObject({ outcome: "blocked", status: 500, source: `${site.origin}/sub-hops-broken`, url: `${site.origin}/broken` });
+    expect(failing.text).toBeUndefined();
+  }, 60_000);
+
+  it.runIf(browser === "camoufox")("reads the page a page sends the tab to once that page has loaded", async () => {
+    // The page shows its text at once; its last script arrives two seconds later and asks another origin for something.
+    // A read that took the text when the page had answered, and not when it had loaded, called the page complete.
+    const page = await read(`${site.origin}/sub-slow`);
+    expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-slow`, url: `${site.origin}/slow`, title: "Slow page", refused: [outsider.origin] });
+    expect(page.text).toContain("when its last script arrives");
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 60_000);
 
   it("reads the page a page sends the tab to inside the grant, and says when that page fails", async () => {
     const moved = await read(`${site.origin}/sub-inside`);
