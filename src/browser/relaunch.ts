@@ -289,7 +289,11 @@ export function missingBrowser(error: unknown): BrowserName | undefined {
 /** What to tell someone whose browser was never downloaded; undefined for every other error. */
 export function missingBrowserMessage(error: unknown, pins: BrowserPins): string | undefined {
   const browser = missingBrowser(error);
-  if (browser === undefined) return undefined;
+  return browser === undefined ? undefined : browserNotDownloadedMessage(browser, pins);
+}
+
+/** The one line that names the pinned download command for a browser that is not on this machine. */
+export function browserNotDownloadedMessage(browser: BrowserName, pins: BrowserPins): string {
   const chromium = browserDownloadCommand("chromium", pins);
   if (browser === "chromium") return `Chromium is not downloaded. Run \`${chromium}\` and start again.`;
   return `Camoufox, the default browser, is not downloaded. Run \`${browserDownloadCommand("camoufox", pins)}\` and start again. To use Chromium instead, run \`${chromium}\` and add \`--browser chromium\`.`;

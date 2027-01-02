@@ -24,6 +24,7 @@ graph TD
     bin
     main
     make
+    mcp
   end
   subgraph stages[" stages "]
     spec
@@ -65,6 +66,7 @@ graph TD
   bin --> input
   bin --> main
   bin --> make
+  bin --> mcp
   bin --> prestep
   bin --> replay
   bin --> secrets
@@ -122,6 +124,8 @@ graph TD
   make --> scraper
   make --> spec
   make --> template
+  mcp --> browser
+  mcp --> input
   navigate --> browser
   navigate --> chooser
   navigate --> input
@@ -188,7 +192,8 @@ The test is whether a reader who has not opened the code can place a new file.
 | --- | --- | --- |
 | `bin/cli.ts` | 581 | The `navvi` binary: argv in, process exit code out. Commands, the stdio and file question protocols, and nothing about how a page is read. |
 | `src/main.ts` | 212 | One run as a function. Parses input, builds the chooser, calls the crawler, returns a `RunSummary`. The Apify actor entry point. |
-| `make` | 1727 | U11, `navvi make`: one whole **compile** as a function. The sequence spec → sample → investigate → reconcile → schema → determinism → compile → verify, the work directory and the ledger that decides whether a stage has to run again, `--answer`, and the one file in the repository outside `browser` that opens a page. |
+| `make` | 1727 | U11, `navvi make`: one whole **compile** as a function. The sequence spec → sample → investigate → reconcile → schema → determinism → compile → verify, the work directory and the ledger that decides whether a stage has to run again, `--answer`, and a page opened outside `browser`. |
+| `mcp` | 1272 | `navvi mcp`: an MCP server over stdio with one tool, `navigate`. The grant (exact origins), the gateway (a proxy that is the browser's only route and answers for every other origin itself), the two drivers (agent-browser for Chromium, Playwright for Camoufox) and the rule that turns a capture into `complete`, `partial`, `denied` or `blocked`. It uses `browser` to launch and `input` for the address rules, and no stage. |
 
 **stages** — the phases of one run. A stage may use another stage and the whole
 vocabulary.
@@ -213,7 +218,7 @@ is running.
 | `scraper` | 1818 | The compiled scraper JSON — the versioned `CompiledScraper` contract, `Status`, extraction against it, and where it is stored. |
 | `declared` | 207 | The one reader of a declared JSON block: JSON-LD, `@graph`, typed nodes, a path out of it. Written four times before it was a module. |
 | `agree` | 217 | "Keep only what the samples agree on": the intersection over a set of samples, and the distinction between a sample that disagreed, a sample that could not answer, and a sample that was never asked. Also written four times before it was a module — see the 2026-09-22 defect in its header. |
-| `browser` | 1203 | Playwright: launch, profiles, relaunch, navigation guards, typing, the injected snapshot and the network capture. The only module that says `chromium`. |
+| `browser` | 1559 | Playwright: launch, profiles, relaunch, navigation guards, typing, the injected snapshot and the network capture. |
 | `chooser` | 2407 | Asking an intelligence a question and trusting only the index that comes back. One interface over Jev, an API model, a signed-in CLI, the host agent and recorded answers. |
 | `guard` | 379 | The prompt-injection pre-filter (U13, R17): the rules for page text that instructs the model reading it, and the quarantine that cuts it out of a question and counts why. Imports nothing; `chooser` runs it on every question that is not the caller's own words. Its eval is `evals/injection/`. |
 | `blocked` | 284 | The challenge lexicon: what "this site is refusing us" looks like, written once so the live check and the offline check cannot disagree. |

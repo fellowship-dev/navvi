@@ -200,6 +200,98 @@ instead of writing Playwright, the one command, how to answer questions itself
 with no key (`--decider agent`, over stdio or with `--agent-mode file` and
 `--resume`), and what each exit code means. [`llms.txt`](llms.txt) indexes the rest.
 
+## MCP server
+
+`navvi mcp` is an MCP server over stdio for an agent that needs to read web
+pages. It has one tool, and it reaches only the origins you start it with.
+
+```bash
+npm install -g navvi
+npx camoufox-js@0.12.0 fetch
+navvi mcp --allow-origin https://example.com
+```
+
+In an MCP client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "navvi": {
+      "command": "navvi",
+      "args": ["mcp", "--allow-origin", "https://example.com", "--allow-origin", "https://docs.example.com"]
+    }
+  }
+}
+```
+
+**The tool.** `navigate` takes an `operation` and nothing that can carry code.
+A field it does not have, such as `script` or `selector`, is an input error and
+nothing is read:
+
+| `operation` | Input | Result |
+|---|---|---|
+| `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
+| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
+| `close` | | Ends the browser. The next `read` starts a new one. |
+
+There is no tool that runs a script, evaluates JavaScript, takes a shell command
+or takes a selector, and no tool the client does not see. The server reads each
+page's text and links with one script of its own, the same for every page. In
+Chromium a second fixed script notes the origin of each WebSocket a page or a
+frame opens, because agent-browser does not list those among a page's requests.
+
+**The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
+`https://example.com` does not cover `http://example.com`,
+`https://www.example.com` or `https://example.com:8443`. Repeat the flag for
+more origins. There is no pattern and no default: without an origin the server
+does not start. A local or private origin also needs
+`--allow-private-host <host>`, for example
+`--allow-origin http://127.0.0.1:3000 --allow-private-host 127.0.0.1`.
+
+The browser's only route is a proxy inside the server. A request to any other
+origin is answered there and never sent: an address you ask for, a link, a
+redirect, a frame, an image, a script's `fetch`, a WebSocket, a service worker.
+A granted name that resolves to a private address is refused too, unless
+`--allow-private-host` names it.
+
+A page's text is taken once the page has loaded and the browser has asked the
+proxy for nothing new for half a second; a page that keeps asking is read
+anyway after three seconds. What a page asks for as it loads, or right after,
+is then part of the result. When a page sends the tab to another page, Camoufox
+reads that page once it has loaded too, and says `blocked` when it has not
+loaded ten seconds after the read began to wait for it; Chromium reads what the tab shows after the quiet
+half second. When that is the page the tab was sent to, the result is `partial`
+because that page's status is not known; when that page is slow to come, the
+tab may still show the page that sent it, and the result is about that page.
+
+**The outcome.** Every result carries `outcome` and `source`, the address it is about:
+
+| `outcome` | Meaning |
+|---|---|
+| `complete` | The page loaded with a status below 400, has visible text, nothing was cut, and no request the page or its frames made while it was read was refused. `close` also answers `complete`. |
+| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve within ten seconds, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
+| `denied` | The address, the link or a redirect is outside the grant, or the page sent the tab there itself with a refresh, a script or a form. `reason` names the origin. Nothing was sent there. `granted` lists what is allowed. A `ref` that is not a link of the page last read is `denied` too. |
+| `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. |
+
+**The browser.** Camoufox by default, Chromium with `--browser chromium` or
+`NAVVI_BROWSER=chromium`, downloaded with the same commands as in
+[Install](#install). Chromium is driven by
+[agent-browser](https://github.com/vercel-labs/agent-browser); agent-browser does
+not drive Camoufox, so Playwright reads the page there. Visible text is what the
+page's body renders, and a link is a rendered `<a href>` with an http or https
+address, in document order, in both browsers. Camoufox starts without the ad
+blocker it bundles: in a browser's first seconds the blocker held a page's
+requests, and a page was read before they were sent. `--headed` shows the window.
+
+**What it does not do.** It does not sign in, fill forms, click, download or
+upload. A service worker's requests are held to the grant like any other, but a
+refused one may be missing from `refused`. A request a page makes later than
+that half second is refused like any other and may be missing from the result. The grant covers HTTP, HTTPS and WebSocket requests; WebRTC is switched
+off, and the browser's own DNS lookups are not filtered. Another program on the
+same machine can use the proxy port while the server runs, and reaches only the
+granted origins through it. Page text is untrusted: the tool returns it as data,
+and what your agent does with it is your agent's policy.
+
 ## Choosers
 
 Navvi asks two kinds of question. The **decider** answers the picks (which
@@ -268,6 +360,7 @@ Apify or any server and logins replay unattended, no gpg needed. See
 
 ## More
 
+- [MCP server](#mcp-server) — `navvi mcp`, one `navigate` tool held to the origins you grant.
 - [Running on Apify](docs/apify.md) — the actor, residential proxies, pay-per-event.
 - [`navvi spec` and `navvi heuristics`](SKILL.md#two-commands-that-read-no-page) — the
   brief as a spec with its open questions, and the rules that decide what a model is asked.

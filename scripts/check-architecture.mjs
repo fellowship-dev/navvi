@@ -23,8 +23,8 @@ const LAYERS = [
     // as a function, the way `main` is one whole run as a function. Filed as a
     // stage it would be legal for a stage to import it, and a stage that knows
     // about the driver is a stage that can only run inside it.
-    comment: "What the outside world calls: the CLI binary, the run entry point and the compile driver.",
-    modules: ["bin", "main", "make"],
+    comment: "What the outside world calls: the CLI binary, the run entry point, the compile driver and the MCP server.",
+    modules: ["bin", "main", "make", "mcp"],
   },
   {
     name: "stages",

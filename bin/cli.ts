@@ -442,6 +442,7 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
     return EXIT.configuration;
   }
   try {
+    if (args.command === "mcp") return await mcp(args, io);
     if (args.command === "spec") return await spec(args, io);
     if (args.command === "make") return await make(args, io);
     return await execute(args, io);
@@ -461,6 +462,41 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
     const missingBrowser = missingBrowserMessage(error, browserPins());
     io.stderr.write(`navvi: ${missingBrowser ?? (error instanceof Error ? (error.stack ?? error.message) : String(error))}\n`);
     return EXIT.short;
+  }
+}
+
+/**
+ * `navvi mcp`: stdout belongs to the protocol from the first byte, so the only
+ * thing this prints there is nothing. A grant that is missing or malformed
+ * ends here, before a browser or a port exists.
+ */
+async function mcp(args: CliArgs, io: CliIo): Promise<number> {
+  const command = args.mcpCommand;
+  if (!command) throw new Error("navvi mcp was parsed without its arguments");
+  if (!io.stdin) {
+    io.stderr.write("navvi: navvi mcp speaks over stdin and stdout, and this host has no stdin.\n");
+    return EXIT.configuration;
+  }
+  const { GrantError, runMcp } = await import("../src/mcp/index.js");
+  try {
+    await runMcp({
+      allowOrigins: command.allowOrigins,
+      allowPrivateHosts: command.allowPrivateHosts,
+      browser: command.browser ?? defaultBrowser(io.env),
+      headed: command.headed,
+      version: packageVersion(),
+      pins: browserPins(),
+      stdin: io.stdin,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    return EXIT.ok;
+  } catch (error) {
+    if (error instanceof GrantError) {
+      io.stderr.write(`navvi: ${error.message}\n`);
+      return EXIT.configuration;
+    }
+    throw error;
   }
 }
 

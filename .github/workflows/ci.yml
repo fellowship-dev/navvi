@@ -66,6 +66,52 @@ jobs:
           # limited. The script hands this read-only token to that one download and to nothing else.
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/check-packed-install.mjs
+  mcp:
+    # `navvi mcp` through a real MCP client, with each browser: the tool list, a
+    # read, a followed link, and an origin that was not granted and must see no request.
+    name: MCP server (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # Ubuntu 24.04 for the same reason as the test job.
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    env:
+      NAVVI_SKIP_BROWSER_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Install the system libraries the browsers need
+        if: runner.os == 'Linux'
+        run: npx playwright install-deps chromium firefox
+      - name: Download Chromium
+        run: npx playwright install chromium
+      - name: Download Camoufox
+        env:
+          # camoufox-js asks the GitHub API for its release; unauthenticated calls from shared runners are rate limited.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx camoufox-js fetch
+      - name: MCP server with Chromium, driven by agent-browser
+        # Also when the Camoufox download failed: the two browsers are separate proofs.
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_BROWSER: chromium
+        run: npx vitest run tests/mcp.test.ts
+      - name: MCP server with Camoufox, the default, driven by Playwright
+        # Also when the Chromium step failed: the two browsers are separate proofs.
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_BROWSER: camoufox
+        run: npx vitest run tests/mcp.test.ts
   push-actor:
     # The beta build on Apify follows every green main; `latest` stays a manual promote.
     # Needs the APIFY_TOKEN repository secret; without it the job is skipped, not failed.

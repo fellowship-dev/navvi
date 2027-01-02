@@ -1,0 +1,258 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { chromiumExecutablePath } from "../browser/launch.js";
+import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
+import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
+import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
+import { originOf } from "./grant.js";
+import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
+
+/**
+ * Chromium, driven by the agent-browser CLI (Apache-2.0, pinned in
+ * package.json). agent-browser starts the browser, opens the page and reports
+ * its status and the requests it made. This file only starts it
+ * with the gateway as its proxy and turns its JSON into a `PageCapture`.
+ *
+ * It uses six agent-browser commands and no other: `open`, `get`,
+ * `network requests`, `console`, `eval` and `close`. `eval` is sent one script,
+ * the fixed one in `page.ts`, because agent-browser's own `get text` answers
+ * with hidden text when a page shows none, and its snapshot gives links in no
+ * fixed order. A second fixed script, `NOTE_SOCKETS`, is registered for every
+ * document, because agent-browser does not list a WebSocket among a page's
+ * requests. Nothing a tool caller writes becomes a script or a selector.
+ *
+ * agent-browser runs with its own empty home directory and a cleaned
+ * environment, so a configuration file or a `NO_PROXY` variable on this
+ * machine cannot add a route around the gateway.
+ */
+
+/** Chromium switches that leave the proxy as the only route and keep the browser from calling home. */
+const CHROMIUM_ARGS = [
+  // Chromium sends loopback requests direct unless told otherwise.
+  "--proxy-bypass-list=<-loopback>",
+  // WebRTC does not use an HTTP proxy; without a proxied route it sends nothing.
+  "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+  "--force-webrtc-ip-handling-policy",
+  "--disable-quic",
+  "--disable-background-networking",
+  "--disable-component-update",
+  "--disable-sync",
+  "--no-first-run",
+];
+
+const COMMAND_TIMEOUT_MS = 60_000;
+/** The statuses a browser follows to another address. */
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+/** agent-browser closes an idle browser by itself, so one that outlives its server does not stay. */
+const IDLE_TIMEOUT = "5m";
+/** Where Chromium is when a navigation got no page to show. */
+const ERROR_PAGE = "chrome-error:";
+
+/**
+ * agent-browser reports a page's requests and leaves its WebSockets out. This
+ * script runs in every document before the page's own and writes the origin of
+ * each WebSocket a page or a frame opens to the console, where `console` reads
+ * it. The socket is made first, so the origin is the one the browser resolved
+ * and an address the browser rejects is not noted; the path and the query stay
+ * out of the console. It changes nothing else about `WebSocket`. Like the page
+ * script, it runs inside the page: a page can write such a line itself, which
+ * only makes its own read `partial`. A worker has no such script.
+ */
+const SOCKET_NOTE = "navvi-websocket ";
+const NOTE_SOCKETS = `(() => {
+  const note = console.debug.bind(console);
+  window.WebSocket = new Proxy(window.WebSocket, {
+    construct(target, args, newTarget) {
+      const socket = Reflect.construct(target, args, newTarget);
+      try { note(${JSON.stringify(SOCKET_NOTE)} + new URL(socket.url).origin); } catch {}
+      return socket;
+    },
+  });
+})();
+`;
+
+interface Reply {
+  success: boolean;
+  data: unknown;
+  error: string | null;
+}
+
+/** Environment variables agent-browser or Chromium would read as configuration. */
+function cleanEnvironment(home: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (/^AGENT_BROWSER_/i.test(name) || /^(https?|all|no)_proxy$/i.test(name)) continue;
+    env[name] = value;
+  }
+  return { ...env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"), XDG_CACHE_HOME: join(home, ".cache"), XDG_DATA_HOME: join(home, ".local", "share") };
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+function text(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+export async function startAgentBrowser(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
+  const executable = chromiumExecutablePath();
+  if (!executable || !existsSync(executable)) throw new DriverError(browserNotDownloadedMessage("chromium", pins));
+  const cli = join(dirname(createRequire(import.meta.url).resolve("agent-browser/package.json")), "bin", "agent-browser.js");
+  // agent-browser keeps a socket under its home, and a socket path has about a hundred bytes: on macOS the
+  // temporary directory alone takes half of them. The home is this server's own, so a short fixed name is unique.
+  const home = await mkdtemp(join(tmpdir(), "nv-"));
+  const socketsScript = join(home, "sockets.js");
+  await writeFile(socketsScript, NOTE_SOCKETS);
+  const env = cleanEnvironment(home);
+  const session = "navvi";
+  // Every command carries the launch settings, so a browser agent-browser has to start again starts behind the gateway too.
+  const settings = [
+    "--session", session,
+    "--json",
+    "--executable-path", executable,
+    "--proxy", options.gatewayUrl,
+    "--args", CHROMIUM_ARGS.join("\n"),
+    "--idle-timeout", IDLE_TIMEOUT,
+    "--init-script", socketsScript,
+    ...(options.headed ? ["--headed"] : []),
+  ];
+
+  function run(command: string[]): Promise<Reply | Reply[]> {
+    return new Promise((done, failed) => {
+      const child = spawn(process.execPath, [cli, ...settings, ...command], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => (stdout += chunk));
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      const timer = setTimeout(() => child.kill("SIGKILL"), COMMAND_TIMEOUT_MS);
+      child.on("error", (error) => {
+        clearTimeout(timer);
+        failed(new DriverError(`agent-browser did not start: ${error.message}`));
+      });
+      child.on("close", () => {
+        clearTimeout(timer);
+        try {
+          done(JSON.parse(stdout) as Reply | Reply[]);
+        } catch {
+          failed(new DriverError(`agent-browser ${command[0]} gave no answer: ${(stderr || stdout).trim().slice(0, 300) || "no output"}`));
+        }
+      });
+    });
+  }
+
+  async function one(command: string[]): Promise<Reply> {
+    const reply = await run(command);
+    if (Array.isArray(reply)) throw new DriverError(`agent-browser ${command[0]} answered with a list`);
+    return reply;
+  }
+
+  async function close(): Promise<void> {
+    await one(["close"]).catch(() => undefined);
+    await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+  }
+
+  // The browser must show the page only the gateway serves before it is given anything else.
+  const canary = await one(["open", CANARY_URL]).catch(async (error: unknown) => {
+    await close();
+    throw error;
+  });
+  if (!canary.success || text(record(canary.data).title) !== CANARY_TITLE) {
+    await close();
+    throw new DriverError(`Chromium did not start behind the gateway, so nothing was opened: ${canary.error ?? "the gateway's page did not load"}`);
+  }
+
+  /** The requests agent-browser recorded since they were last cleared. */
+  async function recorded(): Promise<Array<Record<string, unknown>>> {
+    const asked = record((await one(["network", "requests"])).data).requests;
+    return Array.isArray(asked) ? asked.map(record) : [];
+  }
+
+  /**
+   * The last document the browser asked for. After a load that failed, or behind Chromium's own error page, it is
+   * the address the tab was sent to. agent-browser does not say which frame a request belongs to, so a frame the
+   * page added after sending the tab on would be taken for it.
+   */
+  function lastDocument(requests: Array<Record<string, unknown>>): Record<string, unknown> | undefined {
+    return requests.filter((request) => request.resourceType === "Document").at(-1);
+  }
+
+  /** The origins of the WebSockets the page and its frames opened since the console was last cleared. */
+  async function sockets(): Promise<string[]> {
+    const messages = record((await one(["console"])).data).messages;
+    return (Array.isArray(messages) ? messages : []).map((message) => text(record(message).text)).filter((line) => line.startsWith(SOCKET_NOTE)).map((line) => line.slice(SOCKET_NOTE.length));
+  }
+
+  /** Every address the page asked for: the requests agent-browser lists, and the WebSockets it does not. */
+  async function asked(requests: Array<Record<string, unknown>>): Promise<string[]> {
+    return [...requests.map((request) => text(request.url)).filter(Boolean), ...(await sockets())];
+  }
+
+  async function read(url: string): Promise<PageCapture> {
+    await one(["network", "requests", "--clear"]);
+    await one(["console", "--clear"]);
+    const opened = await one(["open", url]);
+    if (!opened.success) {
+      const requests = await recorded();
+      const shown = text(record((await one(["get", "url"])).data).url);
+      // A failed load leaves Chromium on its own error page; the document it asked for is the address that matters.
+      const last = lastDocument(requests);
+      return {
+        url: originOf(shown) !== null ? shown : text(last?.url) || url,
+        status: null,
+        failure: opened.error ?? "the page did not load",
+        title: "",
+        text: "",
+        links: [],
+        requests: await asked(requests),
+      };
+    }
+    // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
+    await options.quiet();
+    // One evaluation gives the address, the title, the text and the links, so they are of one document.
+    const content = parsePageContent(record((await one(["eval", READ_PAGE])).data).result);
+    // Asked for after the text was taken, so the list covers the whole read.
+    const requests = await recorded();
+    const shown = originOf(content.url) !== null ? content.url : text(record((await one(["get", "url"])).data).url);
+    if (shown.startsWith(ERROR_PAGE)) {
+      // The page sent the tab on (a refresh, a script, a form) and Chromium shows its own error page for the answer.
+      // As after a failed load, the document it asked for is the address that matters, and nothing of the error page is the page's.
+      const last = lastDocument(requests);
+      const status = typeof last?.status === "number" ? last.status : null;
+      return {
+        url: text(last?.url) || url,
+        status,
+        ...(status === null ? { failure: "the browser showed its own error page" } : {}),
+        title: "",
+        text: "",
+        links: [],
+        requests: await asked(requests),
+      };
+    }
+    // The status is the one of the document that was read. agent-browser does not say which frame a request
+    // belongs to, so the page's own document is the first one that was not a redirect (a status that makes a
+    // browser go elsewhere; a 300 or a 304 does not): a frame's comes later.
+    // When that is not the address that was read (the page changed it without loading), or a second document
+    // was asked for at that address, the status is not known.
+    const documents = requests.filter((request) => request.resourceType === "Document");
+    const landed = documents.find((request) => typeof request.status !== "number" || !REDIRECTS.has(request.status));
+    const isRead = (request: Record<string, unknown>) => withoutFragment(text(request.url)) === withoutFragment(shown);
+    const document = landed !== undefined && isRead(landed) && documents.filter(isRead).length === 1 ? landed : undefined;
+    return {
+      url: shown || url,
+      status: typeof document?.status === "number" ? document.status : null,
+      title: content.title,
+      text: content.text,
+      textCut: content.textCut,
+      links: content.links,
+      linksCut: content.linksCut,
+      requests: await asked(requests),
+    };
+  }
+
+  return { browser: "chromium", name: "agent-browser", read, close };
+}

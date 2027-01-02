@@ -46,6 +46,8 @@
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.58",
     "@ai-sdk/gateway": "4.0.87",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "agent-browser": "0.45.1",
     "ai": "7.0.107",
     "apify": "3.7.2",
     "crawlee": "^3.18.1",
