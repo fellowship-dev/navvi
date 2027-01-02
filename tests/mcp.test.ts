@@ -413,20 +413,24 @@ describe("the gateway", () => {
 
     it("reads a request on a connection that has been idle for longer than Node keeps one open", async () => {
       // Node closes an idle connection from a timer of its own, after five seconds unless told otherwise. Here it starts
-      // from 100 ms, so standing still for longer than that is quick; standing still for longer yet changes nothing.
+      // from 100 ms, to which some versions add a second of their own, so standing still for longer than both is quick;
+      // standing still for longer yet changes nothing.
       const create = http.createServer;
       const short = { keepAliveTimeout: 100, keepAliveTimeoutBuffer: 0 } as http.ServerOptions;
-      const spy = vi.spyOn(http, "createServer").mockImplementationOnce(((listener: http.RequestListener) => create(short, listener)) as typeof http.createServer);
+      let server: http.Server | undefined;
+      const spy = vi.spyOn(http, "createServer").mockImplementationOnce(((listener: http.RequestListener) => (server = create(short, listener))) as typeof http.createServer);
       onTestFinished(() => spy.mockRestore());
       const { stood, order, quiet, urls } = await still();
       const socket = await accepted(stood);
-      standStill(stood, urls.slice(0, 1), socket, 500);
+      standStill(stood, urls.slice(0, 1), socket, 1_500);
       vi.advanceTimersByTime(200);
       await turns();
       expect(order).toEqual(["one"]);
       vi.advanceTimersByTime(200);
       await quiet;
       expect(order).toEqual(["one", "quiet"]);
+      // None at all: a longer one would be the same fault after a longer stall.
+      expect(server?.keepAliveTimeout).toBe(0);
     });
 
     it("counts a connection that was waiting, before its request has come", async () => {
