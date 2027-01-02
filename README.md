@@ -241,11 +241,38 @@ Chromium a second fixed script notes the origin of each WebSocket a page or a
 frame opens, because agent-browser does not list those among a page's requests.
 
 **The provider.** `--provider` says where the browser runs, and it is
-required: there is no default provider and no fallback to another one.
-`local-process` is the one built in, a browser the server starts on this
-machine and ends itself. [docs/providers.md](docs/providers.md) is the contract
-every provider meets, and says how navvi attaches to a browser it did not
-start and when it refuses to.
+required: there is no default provider and no fallback to another one. Two are
+built in:
+
+| `--provider` | Where the browser runs | What holds the grant |
+|---|---|---|
+| `local-process` | On this machine: a browser the server starts and ends itself. | The proxy inside this server. |
+| `pylot:cloudflare/<recipe>` | In a box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox tool, started for the session; `close` asks Pylot to stop it and reports whether Pylot confirmed that. | The same proxy, inside a `navvi mcp` that runs in the box beside the browser. This server relays the tool to it. |
+
+```bash
+navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
+```
+
+`pylot` needs the `pylot` command on this machine and a browser recipe of your
+Pylot Worker that declares a preview port and holds no credentials; the route
+and the recipe are always written out. It is not in a published release yet:
+run it from a checkout, as [docs/providers.md](docs/providers.md#the-pylot-provider)
+shows. The tool, the grant and the outcomes below are the same. What differs:
+
+- The first `read` that is not refused waits for the box, about four minutes. An MCP client gives
+  a tool call a time limit, often 60 seconds: raise it to ten minutes for this
+  provider. A client that gives up early gets its own timeout; the server goes
+  on starting the same box and answers a later read from it.
+- The session ends when the box's lease does. A `close` asks Pylot to stop
+  the box, and its receipt is written from Pylot's own record: `browser` is
+  `ended` only when that record confirms the stop, and `unknown` otherwise.
+- The grant holds the browser in the box, not the box: anything else in it has
+  open outbound access.
+
+[docs/providers.md](docs/providers.md) is the contract every provider meets,
+with [what `pylot` does at each step and what it does not hold](docs/providers.md#the-pylot-provider),
+and says how navvi attaches to a browser it did not start and when it refuses
+to.
 
 **The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
 `https://example.com` does not cover `http://example.com`,
@@ -290,7 +317,8 @@ not drive Camoufox, so Playwright reads the page there. Visible text is what the
 page's body renders, and a link is a rendered `<a href>` with an http or https
 address, in document order, in both browsers. Camoufox starts without the ad
 blocker it bundles: in a browser's first seconds the blocker held a page's
-requests, and a page was read before they were sent. `--headed` shows the window.
+requests, and a page was read before they were sent. `--headed` shows the window
+with `local-process`; a provider that runs the browser on another machine refuses it.
 
 **What it does not do.** It does not sign in, fill forms, click, download or
 upload. A service worker's requests are held to the grant like any other, but a

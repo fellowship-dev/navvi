@@ -553,6 +553,7 @@ export function usage(): string {
        navvi secrets seal --name <n> --from gopass:<entry>|env:<VAR>|file:<json> ... [--out <file>]
        navvi secrets list [--in <file>]
        navvi mcp --provider local-process --allow-origin <origin> ... [--browser camoufox|chromium]
+       navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin <origin> ... [--browser camoufox|chromium]
 
 Compile it once so you never drive it again. Prompt in, JSON out; the second
 run replays the compiled scraper with zero model calls and heals drift.
@@ -591,7 +592,9 @@ Commands
                             --allow-private-host <host> is needed for a local or private origin.
                             --provider <name> says where the browser runs and is required: there is no
                             default and no fallback. local-process is a browser this server starts on this
-                            machine. See docs/providers.md in the repository.
+                            machine. pylot:cloudflare/<recipe> is a Pylot box that runs navvi beside its
+                            browser: the route and the recipe are always written, the pylot command must
+                            be installed, and --headed is refused. See docs/providers.md in the repository.
                             --browser and --headed as below. Takes no other flag.
 
 Input
