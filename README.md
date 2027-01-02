@@ -394,21 +394,38 @@ tab may still show the page that sent it, and the result is about that page.
 
 | `outcome` | Meaning |
 |---|---|
-| `complete` | The page loaded with a status below 400, has visible text, neither its text nor its links were cut, and no request the page or its frames made while it was read was refused, failed or was still without an answer. `close` also answers `complete`. |
+| `complete` | The page loaded with a status below 400, has visible text, neither its text nor its links were cut, and no request the page or its frames made while it was read was refused, failed or went unanswered. `close` also answers `complete`. |
 | `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve within ten seconds, a part from a granted origin did not come, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
 | `denied` | The address, the link or a redirect is outside the grant, or the page sent the tab there itself with a refresh, a script or a form. `reason` names the origin. Nothing was sent there. `granted` lists what is allowed. A `ref` that is not a link of the page last read is `denied` too. |
 | `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. When the browser failed, the server ends the session and the result carries its `receipt`. |
 
-A part from a granted origin did not come when its request failed, when it was
-answered with a status of 500 or more, or when it had no answer at the moment
-the text was taken. `reason` names the origin and which of these it was; 502
-can also be the proxy's own, for a site it could not reach. It makes no
-difference what the part was: a script that writes the text and a beacon that
-counts visits are both parts the page asked for. So a page whose data takes
-longer than that quiet half second is `partial`, and so is one that always keeps
-a request waiting for news. An answer below 500, "not found" included, is an
-answer, and so is a stream that stays open. Not seen: a WebSocket that fails,
-what a worker asks for, and an answer that had begun and was still coming.
+The rule for a part from a granted origin is the same on every read. The instant
+the text is taken is when navvi, after that quiet half second, asks the browser
+for it. Every request sent before that instant, since the page's document was
+asked for, is looked at as it stood then:
+
+| `reason` says | The request |
+|---|---|
+| `had not answered` | No headers of an answer had come. |
+| `answered with status 503` | The answer was 500 or more. 502 can also be the proxy's own, for a site it could not reach. |
+| `failed` | It ended with an error, before or after the headers came. |
+
+Each origin is named once, with what became of its parts. What is sent or
+answered after the instant changes nothing. It makes no difference what the part
+was: a script that writes the text and a beacon that counts visits are both
+parts the page asked for. So a page whose data takes longer than the quiet half
+second is `partial`, and so is one that always keeps a request waiting for news.
+
+An answer below 500, "not found" included, is an answer. So are an answer
+without a body, a stream that stays open, and a video the browser stopped loading. Chromium withholds a page
+of another origin that comes in place of a picture or a script, a "not found"
+page for one, and reports an error, so there it counts as `failed`.
+
+Not seen: a WebSocket that fails, what a worker asks for, an answer that had
+begun and was still coming, and in Camoufox a `fetch` whose answer came from
+another origin that does not allow the page to read it. A request that the page
+before sends in the moment between asking for the new page and leaving may be
+counted with the new one.
 
 **The browser.** Camoufox by default, Chromium with `--browser chromium` or
 `NAVVI_BROWSER=chromium`, downloaded with the same commands as in

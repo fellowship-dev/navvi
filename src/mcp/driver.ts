@@ -24,7 +24,7 @@ export interface PageFacts {
   cut?: string[];
 }
 
-/** A request of the page that brought nothing, or nothing in time: its address, and what became of it in navvi's own words. */
+/** A request of the page that brought nothing: its address, and what became of it in navvi's own words. */
 export interface MissingPart {
   url: string;
   why: string;
@@ -32,18 +32,31 @@ export interface MissingPart {
 
 /** What a browser calls a request that was given up: by the page, by a page that left, or because nobody wants the rest of it, as with a video. */
 const GIVEN_UP = /^(?:net::ERR_ABORTED|NS_BINDING_ABORTED)/;
-/** What Camoufox calls a request that got its answer and could not use it: an empty picture, a page in place of one. Without an answer it is a failure. */
+/** What Camoufox calls a request whose answer could not be used: an empty picture, a page in place of one. Without an answer it is a failure. */
 const NOT_USED = /^NS_ERROR_DOM_NETWORK_ERR/;
+/** What a browser may stop taking although it was answered: a video, a stream, and a beacon, whose answer no page can read. */
+const LEFT_EARLY = new Set(["media", "eventsource", "ping", "beacon"]);
+/** An answer without a body. Chromium calls a `fetch` that got one given up, and nothing of it is missing. */
+const NO_BODY = new Set([204, 205]);
+/** What may come and still not be something the browser can show. */
+const MAY_BE_UNUSABLE = new Set(["media", "image"]);
 
 /**
- * Why a request brought nothing, from the status and the error its browser reported; undefined when it was answered.
+ * The one rule for a part that did not come. It is asked of every request sent after the page's document was asked
+ * for and before the instant at which the text is taken, with what the browser had reported of it at that instant:
+ * the status, once the headers of its answer came, and the error, once it ended with one. What is sent or comes
+ * after that instant changes nothing. Undefined when the request was answered.
+ *
  * The gateway answers 502 for a site it cannot reach, and a browser cannot tell that from a 502 of the site, so every
  * 5xx is a part that did not come. A status below 500 is the site's answer, also when it is "not found".
  */
-export function whyMissing(status: number | undefined, error: string | undefined): string | undefined {
-  if (status !== undefined && status >= 500) return `failed with status ${status}`;
-  if (error === undefined || GIVEN_UP.test(error)) return status === undefined ? "had not answered" : undefined;
-  return status !== undefined && NOT_USED.test(error) ? undefined : "failed";
+export function whyMissing(request: { type: string; status?: number | undefined; error?: string | undefined }): string | undefined {
+  const { status, error } = request;
+  const type = request.type.toLowerCase();
+  if (status !== undefined && status >= 500) return `answered with status ${status}`;
+  if (status === undefined) return error === undefined || GIVEN_UP.test(error) ? "had not answered" : "failed";
+  if (error === undefined || (GIVEN_UP.test(error) && (LEFT_EARLY.has(type) || NO_BODY.has(status)))) return undefined;
+  return NOT_USED.test(error) && (status >= 400 || MAY_BE_UNUSABLE.has(type)) ? undefined : "failed";
 }
 
 /** What a driver saw of one page. Everything in it comes from the page and is untrusted. */
@@ -67,7 +80,7 @@ export interface PageCapture {
   page?: PageFacts;
   /** Every address the page and its frames asked for from the start of the read until its text was taken, the document included. */
   requests: string[];
-  /** The requests of the page and its frames that brought nothing by the time its text was taken. Left out by a driver that cannot say. */
+  /** The requests of the page and its frames that had brought nothing when its text was taken; see `whyMissing`. Left out by a driver that cannot say. */
   missing?: MissingPart[];
 }
 

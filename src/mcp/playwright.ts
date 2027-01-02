@@ -233,7 +233,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     const asked = [...parts.entries()];
     const from = asked.findIndex(([request]) => request === (sentOn ?? openedBy));
     return asked.slice(Math.max(from, 0)).flatMap(([request, seen]) => {
-      const why = request.isNavigationRequest() && request.frame() === page.mainFrame() ? undefined : whyMissing(seen.status, seen.error);
+      const why = request.isNavigationRequest() && request.frame() === page.mainFrame() ? undefined : whyMissing({ type: request.resourceType(), ...seen });
       return why === undefined ? [] : [{ url: request.url(), why }];
     });
   }
@@ -272,7 +272,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     const failed = (failure: string): PageCapture => ({ url: lastDocument ?? url, status: null, failure, title: "", text: "", links: [], requests: [...requests] });
     if (opened.failure !== undefined) return failed(opened.failure);
     let content: PageContent | undefined;
-    let before: MissingPart[] = [];
+    let missingAtText: MissingPart[] = [];
     let failure = "";
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
     let sentOnAnswer: Opened["response"] = null;
@@ -321,8 +321,8 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       const taking = sentOn;
       let timer: NodeJS.Timeout | undefined;
       try {
-        // Asked before the text is taken: an answer that comes after this may not be in the text.
-        before = missing();
+        // This is the instant the text is taken at: the text is asked for in the same turn.
+        missingAtText = missing();
         // One evaluation gives the address, the title, the text and the links, so they are of one document.
         const answer = page.evaluate(READ_PAGE);
         answer.catch(() => undefined);
@@ -360,7 +360,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       // The header is that response's too, so it is known when the status is.
       ...withRobotsHeader(content.page, answered ? response.robots : null),
       requests: [...requests],
-      missing: [...before, ...missing()],
+      missing: missingAtText,
     };
   }
 
