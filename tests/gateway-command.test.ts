@@ -6,8 +6,12 @@ import net from "node:net";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { startGateway } from "../src/mcp/gateway.js";
+import { runGateway } from "../src/mcp/gateway-command.js";
+import { parseGrant } from "../src/mcp/grant.js";
 import { cli, REPO } from "./mcp-helpers.js";
 import { countingSite, makeAuthority, type Authority, type Counts, type CountingSite } from "./mcp-https-helpers.js";
 
@@ -39,6 +43,14 @@ dns.lookup = async (name) => {
 syncBuiltinESMExports();
 `;
 
+/** Every port refused, the way a machine that has none left refuses it. */
+const NO_PORT = `import net from "node:net";
+net.Server.prototype.listen = function () {
+  process.nextTick(() => this.emit("error", Object.assign(new Error("listen EADDRINUSE"), { code: "EADDRINUSE" })));
+  return this;
+};
+`;
+
 // ------------------------------------------------------------ the command
 
 interface Command {
@@ -53,16 +65,21 @@ interface Command {
 let dir: string;
 const started: ChildProcess[] = [];
 
-/** Starts `navvi gateway` and resolves with its first line; rejects with what it wrote to stderr when it ends before that. */
-async function start(origins: string[], privateHosts: string[]): Promise<Command> {
-  const flags = [...origins.flatMap((origin) => ["--allow-origin", origin]), ...privateHosts.flatMap((host) => ["--allow-private-host", host])];
-  const child = spawn(process.execPath, ["--import", "tsx", "--import", pathToFileURL(join(dir, "resolver.mjs")).href, resolve(REPO, "bin/cli.ts"), "gateway", ...flags], {
+/** `navvi gateway` as a process, with a script of this test's own loaded before it. */
+function launch(flags: string[], preload: string): ChildProcess {
+  const child = spawn(process.execPath, ["--import", "tsx", "--import", pathToFileURL(join(dir, preload)).href, resolve(REPO, "bin/cli.ts"), "gateway", ...flags], {
     cwd: REPO,
     // No browser to find: the home, the browsers' folder and the PATH are empty. Nothing to read on stdin either.
     env: { ...process.env, HOME: join(dir, "home"), PLAYWRIGHT_BROWSERS_PATH: join(dir, "browsers"), PATH: join(dir, "bin") },
     stdio: ["ignore", "pipe", "pipe"],
   });
   started.push(child);
+  return child;
+}
+
+/** Starts `navvi gateway` and resolves with its first line; rejects with what it wrote to stderr when it ends before that. */
+async function start(origins: string[], privateHosts: string[]): Promise<Command> {
+  const child = launch([...origins.flatMap((origin) => ["--allow-origin", origin]), ...privateHosts.flatMap((host) => ["--allow-private-host", host])], "resolver.mjs");
   let out = "";
   let err = "";
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => child.once("close", (code, signal) => done({ code, signal })));
@@ -104,8 +121,8 @@ async function curl(proxy: string, url: string, ...more: string[]): Promise<Fetc
   const [headers, body] = [at("headers"), at("body")];
   await Promise.all([writeFile(headers, ""), writeFile(body, "")]);
   const exit = await new Promise<number>((done, failed) => {
-    // -q: no settings of this machine's own.
-    execFile("curl", ["-q", "-sS", "--max-time", "20", "--noproxy", "", "--proxy", proxy, "--cacert", authority.file, "-D", headers, "-o", body, ...more, url], (error) => {
+    // -q: no settings of this machine's own. Five seconds: no test makes more than eight of these, and a test has sixty.
+    execFile("curl", ["-q", "-sS", "--max-time", "5", "--noproxy", "", "--proxy", proxy, "--cacert", authority.file, "-D", headers, "-o", body, ...more, url], (error) => {
       if (error !== null && typeof error.code !== "number") failed(error);
       else done(Number(error?.code ?? 0));
     });
@@ -156,7 +173,7 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
   }
 }
 
-async function open(server: net.Server): Promise<number> {
+async function openPort(server: net.Server): Promise<number> {
   await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
   return (server.address() as AddressInfo).port;
 }
@@ -170,11 +187,12 @@ beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), "navvi-gateway-"));
   await Promise.all(["home", "browsers", "bin"].map((folder) => mkdir(join(dir, folder))));
   await writeFile(join(dir, "resolver.mjs"), RESOLVER);
+  await writeFile(join(dir, "no-port.mjs"), NO_PORT);
   authority = await makeAuthority(dir, "gateway");
   const certificate = await authority.issue("IP:127.0.0.1,DNS:harbour.example");
   plain = http.createServer(pages);
   secure = https.createServer({ key: certificate.key, cert: certificate.cert }, pages);
-  site = { http: `http://127.0.0.1:${await open(plain)}`, https: `https://127.0.0.1:${await open(secure)}` };
+  site = { http: `http://127.0.0.1:${await openPort(plain)}`, https: `https://127.0.0.1:${await openPort(secure)}` };
   outsider = await countingSite(certificate);
   harbour = await countingSite(certificate);
   const { port } = new URL(harbour.http);
@@ -263,8 +281,7 @@ describe("navvi gateway", () => {
     expect(forged.answers[0]!.headers).toContain("x-lock: shut");
     // Over https the proxy cannot read what the site sends, and answers first: the tunnel was opened, so the 403 after it is the site's.
     const tls = await curl(proxy, `${site.https}/forged`);
-    expect(tls.answers[0]).toMatchObject({ status: 200, refused: null });
-    expect(tls.answers[1]).toMatchObject({ status: 403 });
+    expect(verdicts(tls)).toEqual([[200, null], [403, "outside-grant, private-address"]]);
     expect(tls.exit).toBe(0);
     expect((await curl(proxy, `${outsider.https}/`)).exit).not.toBe(0);
   });
@@ -292,9 +309,8 @@ describe("navvi gateway", () => {
       socket.on("error", () => undefined);
       return { socket, answered, closed };
     };
-    const endpoint = new URL(site.https).host;
-    const tunnel = connection(`CONNECT ${endpoint} HTTP/1.1\r\nHost: ${endpoint}\r\n\r\n`);
-    const waiting = connection(`GET ${site.http}/slow HTTP/1.1\r\nHost: ${new URL(site.http).host}\r\n\r\n`);
+    const tunnel = connection(connect(site.https));
+    const waiting = connection(get(`${site.http}/slow`));
     expect(await tunnel.answered).toContain("200 Connection Established");
     await arrived;
     expect([tunnel.socket.destroyed, waiting.socket.destroyed, command.child.exitCode]).toEqual([false, false, null]);
@@ -308,6 +324,125 @@ describe("navvi gateway", () => {
       socket.on("error", (error: NodeJS.ErrnoException) => done(error.code));
     });
     expect(again).toBe("ECONNREFUSED");
+  });
+});
+
+/** One request written by hand on a connection of its own. */
+function send(proxy: string, request: string): { socket: net.Socket; closed: Promise<void> } {
+  const { hostname, port } = new URL(proxy);
+  const socket = net.connect(Number(port), hostname, () => socket.write(request));
+  socket.on("error", () => undefined);
+  socket.resume();
+  return { socket, closed: new Promise((done) => socket.once("close", () => done())) };
+}
+
+const get = (url: string) => `GET ${url} HTTP/1.1\r\nHost: ${new URL(url).host}\r\n\r\n`;
+const connect = (origin: string) => `CONNECT ${new URL(origin).host} HTTP/1.1\r\nHost: ${new URL(origin).host}\r\n\r\n`;
+
+/** Waits until something holds, for two seconds at most, and says whether it does. */
+async function within2s(holds: () => boolean): Promise<boolean> {
+  for (const end = Date.now() + 2_000; !holds() && Date.now() < end; ) await settle(20);
+  return holds();
+}
+
+describe("closing the gateway, seen from the site", () => {
+  it("ends every connection to the site: one kept open after an answer, one waiting for an answer, one tunnel", async () => {
+    const open = new Set<net.Socket>();
+    let asked = 0;
+    const far = http.createServer((req, res) => {
+      asked += 1;
+      if (req.url !== "/slow") res.end("here");
+    });
+    far.on("connection", (socket) => {
+      open.add(socket);
+      socket.on("close", () => open.delete(socket));
+    });
+    const origin = `http://127.0.0.1:${await openPort(far)}`;
+    const direct = await startGateway(parseGrant([origin], ["127.0.0.1"]));
+    try {
+      send(direct.url, get(`${origin}/slow`));
+      expect(await within2s(() => asked === 1)).toBe(true);
+      // A second request while the first still waits, so it has a connection of its own, which is kept after the answer.
+      expect((await curl(direct.url, `${origin}/`)).body).toBe("here");
+      send(direct.url, connect(origin));
+      expect(await within2s(() => open.size === 3)).toBe(true);
+      await direct.close();
+      // Before the site itself gives up on an idle connection, which takes it five seconds.
+      expect(await within2s(() => open.size === 0)).toBe(true);
+    } finally {
+      await direct.close().catch(() => undefined);
+      far.closeAllConnections();
+      far.close();
+    }
+  });
+
+  it("opens nothing for a name that is found only after the close", async () => {
+    const late = await countingSite(await authority.issue("DNS:harbour.example"));
+    const origin = `http://harbour.example:${new URL(late.http).port}`;
+    /** Asks in both ways, waits for both lookups, and closes either before or after the name is found. */
+    const ask = async (order: "close first" | "answer first") => {
+      const answers: Array<(addresses: string[]) => void> = [];
+      const direct = await startGateway(parseGrant([origin], ["harbour.example"]), () => new Promise((found) => answers.push(found)));
+      send(direct.url, get(`${origin}/`));
+      send(direct.url, connect(origin));
+      expect(await within2s(() => answers.length === 2)).toBe(true);
+      if (order === "close first") await direct.close();
+      for (const found of answers) found(["127.0.0.1"]);
+      await settle(300);
+      await direct.close().catch(() => undefined);
+    };
+    try {
+      await ask("close first");
+      expect(late.counts).toEqual(NOTHING);
+      // The control: the same two requests, with the name found in time.
+      await ask("answer first");
+      expect(late.counts).toMatchObject({ connections: 2, httpRequests: 1 });
+    } finally {
+      await late.close();
+    }
+  });
+});
+
+describe("navvi gateway, when it cannot go on", () => {
+  const flags = ["--allow-origin", "https://example.com"];
+  /** What a command wrote to stderr, and how it ended. */
+  const ending = (child: ChildProcess) => {
+    let stderr = "";
+    child.stderr!.on("data", (chunk) => (stderr += chunk));
+    return new Promise<{ code: number | null; stderr: string }>((done) => child.once("close", (code) => done({ code, stderr })));
+  };
+
+  it("ends with 1 and one line when nobody reads its output", async () => {
+    const child = launch(flags, "resolver.mjs");
+    const ended = ending(child);
+    child.stdout!.destroy();
+    expect(await ended).toEqual({ code: 1, stderr: expect.stringMatching(/^navvi: navvi gateway stopped: [^\n]*EPIPE[^\n]*\n$/) });
+  });
+
+  it("leaves no signal listener behind, and no port open", async () => {
+    const listeners = () => [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+    const before = listeners();
+    let line = "";
+    const broken = new Writable({
+      write(chunk, _encoding, done) {
+        line += String(chunk);
+        done(new Error("nobody reads this"));
+      },
+    });
+    await expect(runGateway({ allowOrigins: ["https://example.com"], allowPrivateHosts: [], stdout: broken })).rejects.toThrow("nobody reads this");
+    expect(listeners()).toEqual(before);
+    const { socket, closed } = send((JSON.parse(line) as { proxy: string }).proxy, "");
+    await closed;
+    expect(socket.bytesRead).toBe(0);
+    expect(socket.errored).toMatchObject({ code: "ECONNREFUSED" });
+  }, 10_000);
+
+  it("ends with 1 and one line when no port can be opened", async () => {
+    const child = launch(flags, "no-port.mjs");
+    let stdout = "";
+    child.stdout!.on("data", (chunk) => (stdout += chunk));
+    expect(await ending(child)).toEqual({ code: 1, stderr: "navvi: navvi gateway stopped: listen EADDRINUSE\n" });
+    expect(stdout).toBe("");
   });
 });
 
