@@ -113,11 +113,11 @@ function tunnel(gateway: Gateway, endpoint: string, path = "/tides"): Promise<{ 
 /**
  * Holds this process, the gateway's own, still while another one connects to the gateway's port, once for each URL, and
  * sends its request; for an empty URL it only connects. With `open`, a connection of the test's own, it sends the first
- * request on that one. It ends when the system shows all of it waiting on the port. Nothing runs here until then, so all
- * of it is unread.
+ * request on that one. It ends when the system shows all of it waiting on the port, and `longer` ms after that. Nothing
+ * runs here until then, so all of it is unread.
  */
-function standStill(gateway: Gateway, urls: string[], open?: net.Socket): void {
-  const args = [resolve(REPO, "tests/stand-still.mjs"), new URL(gateway.url).port, String(open?.localPort ?? "-"), ...urls];
+function standStill(gateway: Gateway, urls: string[], open?: net.Socket, longer = 0): void {
+  const args = [resolve(REPO, "tests/stand-still.mjs"), new URL(gateway.url).port, String(open?.localPort ?? "-"), String(longer), ...urls];
   // The other process writes to the connection itself, as its descriptor 3: this one could not finish a write while it waits.
   const descriptor = (open as unknown as { _handle: { fd: number } } | undefined)?._handle.fd;
   execFileSync(process.execPath, args, { timeout: 30_000, stdio: ["ignore", "ignore", "inherit", ...(descriptor === undefined ? [] : [descriptor])] });
@@ -407,6 +407,24 @@ describe("the gateway", () => {
       await turns();
       expect(order).toEqual(["one"]);
       vi.advanceTimersByTime(1);
+      await quiet;
+      expect(order).toEqual(["one", "quiet"]);
+    });
+
+    it("reads a request on a connection that has been idle for longer than Node keeps one open", async () => {
+      // Node closes an idle connection from a timer of its own, after five seconds unless told otherwise. Here it starts
+      // from 100 ms, so standing still for longer than that is quick; standing still for longer yet changes nothing.
+      const create = http.createServer;
+      const short = { keepAliveTimeout: 100, keepAliveTimeoutBuffer: 0 } as http.ServerOptions;
+      const spy = vi.spyOn(http, "createServer").mockImplementationOnce(((listener: http.RequestListener) => create(short, listener)) as typeof http.createServer);
+      onTestFinished(() => spy.mockRestore());
+      const { stood, order, quiet, urls } = await still();
+      const socket = await accepted(stood);
+      standStill(stood, urls.slice(0, 1), socket, 500);
+      vi.advanceTimersByTime(200);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(200);
       await quiet;
       expect(order).toEqual(["one", "quiet"]);
     });

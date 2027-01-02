@@ -241,6 +241,11 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     });
   });
 
+  // Node closes a connection that has been idle for a few seconds, from a timer. When this process stood still, that one
+  // too can run before the sockets are read, and a request waiting on the connection would be lost. The browser is the
+  // only client: it closes the connections it no longer wants, and `close` ends the rest.
+  server.keepAliveTimeout = 0;
+
   server.on("connect", (req: http.IncomingMessage, client: Duplex, head: Buffer) => {
     const refuse = (status: number, text: string) => {
       client.end(`HTTP/1.1 ${status} ${text}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);

@@ -2,15 +2,15 @@
  * Run by `standStill` in mcp.test.ts while the test's own process waits for it. Connects to a port on loopback once for
  * each URL and sends a request for it, or only connects for an empty one, and ends when the system shows all of it
  * waiting on the port's side. With the client port of a connection the test opened itself, which is descriptor 3 here, the
- * first request is sent on that one.
+ * first request is sent on that one. It ends `longer` ms after all is waiting.
  *
- *   node stand-still.mjs <port> <client port or -> [url ...]
+ *   node stand-still.mjs <port> <client port or -> <longer> [url ...]
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 
-const [port, open, ...urls] = process.argv.slice(2);
+const [port, open, longer, ...urls] = process.argv.slice(2);
 /** For each client port, how many bytes must be waiting. */
 const expected = new Map();
 const requestFor = (url) => (url === "" ? "" : `GET ${url} HTTP/1.1\r\nHost: ${new URL(url).host}\r\n\r\n`);
@@ -57,4 +57,4 @@ function waiting() {
 
 // Until it is there, however long that takes; the test gives up on this process if it never is.
 for (let unread = waiting(); [...expected].some(([client, bytes]) => unread.get(client) !== bytes); ) unread = waiting();
-process.exit(0);
+setTimeout(() => process.exit(0), Number(longer));
