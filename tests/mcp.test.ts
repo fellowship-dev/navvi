@@ -546,7 +546,7 @@ describe("the navigator's outcomes", () => {
 describe("what the page script says", () => {
   it("is read as data, whatever shape it has", () => {
     const empty = { url: "", title: "", text: "", textCut: false, links: [], linksCut: false };
-    for (const answer of [undefined, null, 7, "not json", "[1,2]", '"text"', { text: 7, links: "x", textCut: "yes" }]) expect(parsePageContent(answer), String(answer)).toEqual(empty);
+    for (const answer of [undefined, null, 7, { text: "not sent as a string", page: { words: 1 } }, "not json", "[1,2]", '"text"', { text: 7, links: "x", textCut: "yes" }]) expect(parsePageContent(answer), String(answer)).toEqual(empty);
     expect(parsePageContent(JSON.stringify({ url: "https://a.example/", title: "T", text: "words", textCut: true, linksCut: true, links: [{ text: "in", url: "https://a.example/in", cut: true }, { text: 1, url: "x" }, null, { text: "no cut said", url: "https://a.example/b" }] }))).toEqual({
       url: "https://a.example/",
       title: "T",
@@ -592,10 +592,15 @@ describe("what a page says about itself, as data", () => {
     expect(JSON.stringify(some).length).toBeLessThanOrEqual(20_000);
     // Everything at its largest, in characters that JSON writes as six.
     const long = "\u0001".repeat(3_000);
-    const most = report({ language: long, canonical: Array(101).fill(long), robotsTag: Array(101).fill(long), headings: Array(101).fill({ level: 1, text: long }), alternates: Array(101).fill({ language: long, url: long }), words: Number.MAX_SAFE_INTEGER }, long);
+    const most = report({ language: long, canonical: Array(40).fill(long), robotsTag: Array(40).fill(long), headings: Array(40).fill({ level: 1, text: long }), alternates: Array(40).fill({ language: long, url: long }), words: Number.MAX_SAFE_INTEGER }, long);
     expect(JSON.stringify(most).length).toBeLessThanOrEqual(20_000);
-    expect(most).toMatchObject({ language: long.slice(0, 2_000), words: Number.MAX_SAFE_INTEGER });
-    expect(most.cut).toContain("the robots header: left out, because page is held to 20000 characters");
+    // The header comes first, so nothing else can take its place.
+    expect(most).toMatchObject({ robotsHeader: long.slice(0, 2_000), words: Number.MAX_SAFE_INTEGER });
+    expect(most.cut).toContain("the language: left out, because page is held to 20000 characters");
+    const full = report({ canonical: Array(40).fill("c".repeat(2_000)) }, null);
+    expect(full.robotsHeader).toBe("unknown");
+    expect(full.canonical).toHaveLength(9);
+    expect(full.cut).toEqual(["the canonical addresses after the first 9: left out, because page is held to 20000 characters"]);
     // What fits is whole.
     expect(report({ headings }).cut).toBeUndefined();
   });
@@ -621,6 +626,9 @@ describe("what a page says about itself, as data", () => {
     // It clips a name at 256 bytes, and two names clipped to the same one leave a single header in a small map.
     expect(robotsHeaderIn({ "content-type": "text/html", ["x".repeat(256)]: "1" })).toBeNull();
     expect(robotsHeaderIn({ "content-type": "text/html", ["x".repeat(255)]: "1" })).toBeUndefined();
+    // A name clipped to the room that is left has no value, and can take the place of a header of that name.
+    expect(robotsHeaderIn({ "content-type": "text/html", "x-r": "" })).toBeNull();
+    expect(robotsHeaderIn({ "x-robots-tag": "" })).toBeNull();
   });
 });
 
