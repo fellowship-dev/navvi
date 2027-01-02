@@ -1200,6 +1200,19 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(endless).toMatchObject({ outcome: "partial", textLeft: 380_000, reason: expect.stringContaining("the text was cut at 400000 characters") });
   }, 60_000);
 
+  it("keeps every character of a long text that is not in English", async () => {
+    let page = await read(`${site.origin}/tide-in-japanese`);
+    const parts = [page.text!];
+    while (page.textLeft !== undefined) {
+      page = await navigate({ operation: "more" });
+      parts.push(page.text!);
+    }
+    const text = parts.join("");
+    expect(text).toHaveLength(300_000);
+    // Compared as a yes or no: a difference in a text this long takes minutes to print.
+    expect(text === "潮の満ち引き".repeat(50_000)).toBe(true);
+  }, 60_000);
+
   it("reports a failing page and an unreachable origin as blocked", async () => {
     expect(await read(`${site.origin}/broken`)).toMatchObject({ outcome: "blocked", source: `${site.origin}/broken`, status: 500 });
     const unreachable = await read(`${dead}/`);

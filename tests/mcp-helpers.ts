@@ -118,6 +118,9 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
       case "/manual":
         // 48,000 characters: the one sentence worth reading starts at 45,000.
         return send(200, html("Manual", `<p>${"tide ".repeat(9_000)}The spare key hangs behind the chart. ${"tide ".repeat(600).slice(0, 2_962).trim()}</p><a href="/tides">Tide table</a>`));
+      case "/tide-in-japanese":
+        // 300,000 characters of three bytes each: far more than a pipe passes on at once.
+        return send(200, html("潮", `<p>${"潮の満ち引き".repeat(50_000)}</p>`), { "content-type": "text/html; charset=utf-8" });
       case "/endless":
         return send(200, html("Endless", `<p>${"x".repeat(450_000)}</p>`));
       case "/long":

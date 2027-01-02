@@ -73,7 +73,7 @@ export const READ_PAGE = `(() => {
       words: (text.match(/\\S+/g) || []).length,
     };
   } catch {}
-  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, ${LIMITS.textChars}), textCut: text.length > ${LIMITS.textChars}, links, linksCut, page });
+  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, ${LIMITS.heldChars}), textCut: text.length > ${LIMITS.heldChars}, links, linksCut, page });
 })()`;
 
 export interface PageContent {
