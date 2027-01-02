@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { launch, type LaunchedBrowser } from "../src/browser/launch.js";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { robotsHeaderIn } from "../src/mcp/agent-browser.js";
@@ -1137,6 +1138,257 @@ describe("a page that sends the tab on, when the browser reports the request fir
   });
 });
 
+// ------------------- a page shown before its own request is reported
+
+/**
+ * Holds back what Camoufox reports about the requests for the tab's own documents, and passes everything else on, so
+ * a document is shown and loads before Playwright hears of the request for it. The browser can give that order by
+ * itself; here it always does. What is held is given in the order it came, one request at a time: a redirect is two.
+ */
+function holdDocumentReports(page: Page) {
+  interface Session {
+    emit(name: string, event: { requestId?: string; navigationId?: string; frameId?: string }): boolean;
+  }
+  const tab = (page as unknown as { _connection: { toImpl(page: Page): { mainFrame(): { _id: string }; delegate: { _session: Session } } } })._connection.toImpl(page);
+  const session = tab.delegate._session;
+  const pass = session.emit.bind(session);
+  const held = new Map<string, { free: boolean; reports: Array<() => void> }>();
+  let documentsToo = false;
+  let failing = false;
+  session.emit = (name, event) => {
+    if (documentsToo && name === "Page.navigationCommitted") return true;
+    if (!name.startsWith("Network.") || event.requestId === undefined) return pass(name, event);
+    if (name === "Network.requestWillBeSent" && event.navigationId !== undefined && event.frameId === tab.mainFrame()._id) held.set(event.requestId, { free: false, reports: [] });
+    const own = held.get(event.requestId);
+    if (own === undefined || own.free) return pass(name, event);
+    own.reports.push(() => {
+      if (failing && name === "Network.requestFinished") pass("Network.requestFailed", { requestId: event.requestId, errorCode: "NS_ERROR_NET_PARTIAL_TRANSFER" } as { requestId?: string });
+      else pass(name, event);
+    });
+    return true;
+  };
+  return {
+    /** How many requests for a document are held. */
+    count: () => [...held.values()].filter((one) => !one.free).length,
+    /** Reports those held from place `from` up to `to`, all of them when not said, and what is still to come of these. */
+    release(from = 0, to = Infinity) {
+      for (const one of [...held.values()].filter((each) => !each.free).slice(from, to)) {
+        one.free = true;
+        for (const report of one.reports.splice(0)) report();
+      }
+    },
+    /** From now on the test is not told of a document the tab shows. */
+    holdDocuments: () => void (documentsToo = true),
+    /** What is released from now on says that the request broke off after its answer began. */
+    failRequests: () => void (failing = true),
+  };
+}
+
+describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(process.env) === "camoufox")("a page Camoufox shows before it reports the page's own request", () => {
+  let server: Site;
+  let gateway: Gateway;
+  let launched: LaunchedBrowser;
+  /** How often each address was asked for. Each test asks for addresses of its own, because they run at the same time. */
+  const asked: Record<string, number> = {};
+
+  const text = (title: string, more = "") => `<!doctype html><title>${title}</title><p>The text of ${title}.</p>${more}`;
+
+  beforeAll(async () => {
+    server = await listen((req, res) => {
+      const url = req.url ?? "";
+      const time = (asked[`${req.method} ${url}`] = (asked[`${req.method} ${url}`] ?? 0) + 1);
+      const send = (status: number, body: string, robots?: string, location?: string) =>
+        void res.writeHead(status, { "content-type": "text/html", "cache-control": "no-store", ...(robots === undefined ? {} : { "x-robots-tag": robots }), ...(location === undefined ? {} : { location }) }).end(body);
+      switch (url.split("?")[0]) {
+        case "/plain":
+          return send(200, text("Plain"), "noarchive");
+        case "/broken":
+          return send(500, text("Broken"));
+        case "/drops":
+          return void res.destroy();
+        case "/hop":
+          return send(302, "", undefined, "/plain");
+        case "/hop-to-itself":
+          return time === 1 ? send(302, "", undefined, url) : send(200, text("After the hop"));
+        case "/twice":
+          return send(200, text("Twice"), time === 1 ? "first" : undefined);
+        case "/reloads":
+          // Loads itself again at once; the second answer is another one.
+          return send(200, text("Reloads", time === 1 ? "<script>location.reload()</script>" : ""), time === 1 ? "first" : undefined);
+        case "/reloads-broken":
+          return time === 1 ? send(200, text("Reloads", "<script>location.reload()</script>")) : send(503, text("Busy"));
+        case "/reloads-late":
+          // After the text was taken, which is at most three seconds after the load, and before the read stops waiting.
+          return send(200, text("Reloads late", time === 1 ? "<script>addEventListener('load', () => setTimeout(() => location.reload(), 3500))</script>" : ""), time === 1 ? undefined : "second");
+        case "/sends-on":
+          return send(200, text("Sends on", '<script>location.href = "/plain"</script>'));
+        case "/asks-itself":
+          return send(200, text("Asks itself", "<script>fetch(location.href)</script>"));
+        case "/frames-itself":
+          // A form opens the page's own address in a frame.
+          if (req.method === "POST") return send(200, text("In the frame"));
+          return send(200, text("Frames itself", `<iframe name="part"></iframe><form id="go" method="post" target="part"></form><script>document.getElementById("go").submit()</script>`));
+        default:
+          return send(404, text("Not found"));
+      }
+    });
+    gateway = await startGateway(parseGrant([server.origin], ["127.0.0.1"]));
+    launched = await launch({ browser: "camoufox", headed: false, proxyUrl: gateway.url, proxyOnly: true });
+  }, 120_000);
+
+  afterAll(async () => {
+    await launched?.close();
+    await gateway?.close();
+    await server?.close();
+  });
+
+  /** A tab of its own. `opened` is called each time Playwright has answered `goto`. */
+  async function tab(opened: (reports: ReturnType<typeof holdDocumentReports>) => void) {
+    const page = await launched.context.newPage();
+    await page.goto(CANARY_URL);
+    const reports = holdDocumentReports(page);
+    const answers: unknown[] = [];
+    const goto = page.goto.bind(page);
+    page.goto = async (...args) => {
+      const response = await goto(...args);
+      answers.push(response);
+      opened(reports);
+      return response;
+    };
+    const driver = drivePage(page, { gatewayUrl: gateway.url, quiet: gateway.quiet, granted: () => true, loopbackCanaryUrl: "", headed: false }, { browser: "camoufox", close: async () => "ended" });
+    const navigator = new Navigator({ grant: parseGrant([server.origin], ["127.0.0.1"]), start: async () => fakeSession(driver) });
+    return {
+      reports,
+      navigator,
+      async read(path: string): Promise<NavigateResult> {
+        const before = answers.length;
+        const result = await navigator.navigate({ operation: "read", url: `${server.origin}${path}` });
+        // Without this the order was not the one the test is about.
+        expect(answers.slice(before), "Playwright knew the page's request, so the order was not forced").toEqual([null]);
+        return result;
+      },
+    };
+  }
+  const expectUnknown = (result: NavigateResult, title: string) => {
+    expect(result, JSON.stringify(result)).toMatchObject({ outcome: "partial", reason: "the browser did not report the page's status", title, page: { robotsHeader: "unknown" } });
+    expect(result.status).toBeUndefined();
+  };
+
+  it.concurrent("has the status and the robots header of that page", async () => {
+    const { read } = await tab((reports) => reports.release());
+    const page = await read("/plain?late");
+    expect(page, JSON.stringify(page)).toMatchObject({ outcome: "complete", status: 200, title: "Plain", page: { robotsHeader: "noarchive" } });
+    const broken = await read("/broken");
+    expect(broken, JSON.stringify(broken)).toMatchObject({ outcome: "blocked", status: 500 });
+  });
+
+  it.concurrent("has no status when the request is never reported", async () => {
+    const { read, reports } = await tab(() => undefined);
+    expectUnknown(await read("/plain?never"), "Plain");
+    expect(reports.count()).toBe(1);
+  });
+
+  it.concurrent("has the status of the page at the end of a redirect", async () => {
+    const { read } = await tab((reports) => reports.release());
+    const page = await read("/hop?whole");
+    expect(page, JSON.stringify(page)).toMatchObject({ outcome: "complete", status: 200, url: `${server.origin}/plain`, page: { robotsHeader: "noarchive" } });
+  });
+
+  it.concurrent("does not take a redirect's answer when that is all that is reported", async () => {
+    const { read } = await tab((reports) => reports.release(0, 1));
+    expectUnknown(await read("/hop?first"), "Plain");
+  });
+
+  it.concurrent("does not take a redirect's answer when the redirect has the page's own address", async () => {
+    const { read } = await tab((reports) => reports.release(0, 1));
+    expectUnknown(await read("/hop-to-itself"), "After the hop");
+  });
+
+  it.concurrent("takes no answer from the read before", async () => {
+    let reads = 0;
+    const { read, reports } = await tab((held) => {
+      if (++reads === 2) held.release(0, 1);
+    });
+    expectUnknown(await read("/twice"), "Twice");
+    expectUnknown(await read("/twice"), "Twice");
+    expect(reports.count()).toBe(1);
+  });
+
+  it.concurrent("takes no answer from the document before, when a page loads itself again", async () => {
+    const { read } = await tab((reports) => reports.release(0, 1));
+    expectUnknown(await read("/reloads"), "Reloads");
+  });
+
+  it.concurrent("does not call a failing page complete for the answer of the document before it", async () => {
+    const { read } = await tab((reports) => reports.release(0, 1));
+    expectUnknown(await read("/reloads-broken"), "Busy");
+  });
+
+  it.concurrent("takes no answer from the page the tab went on to after the text was taken", async () => {
+    // The page's own request is never reported. The next one is, and that its document is shown is not.
+    const { read, reports } = await tab((held) => held.holdDocuments());
+    const passing = setInterval(() => reports.release(1), 5);
+    try {
+      expectUnknown(await read("/reloads-late"), "Reloads late");
+    } finally {
+      clearInterval(passing);
+    }
+    expect(asked["GET /reloads-late"]).toBe(2);
+  });
+
+  it.concurrent("is not complete when the page sends the tab to another address", async () => {
+    const all = await tab((reports) => reports.release());
+    const page = await all.read("/sends-on?all");
+    expect(page, JSON.stringify(page)).toMatchObject({ outcome: "blocked", url: `${server.origin}/plain`, reason: expect.stringContaining("that address had not loaded") });
+  });
+
+  it.concurrent("has no status when only the page that sent the tab on is reported", async () => {
+    const { read } = await tab((reports) => reports.release(0, 1));
+    expectUnknown(await read("/sends-on?first"), "Plain");
+  });
+
+  it.concurrent("has no status when the page's request broke off after its answer began", async () => {
+    const { read } = await tab((reports) => {
+      reports.failRequests();
+      reports.release();
+    });
+    expectUnknown(await read("/plain?broke-off"), "Plain");
+  });
+
+  it.concurrent("is blocked when the site drops the page's request", async () => {
+    // Here Playwright does not answer `goto` with nothing: it fails, while the request is still held.
+    const { navigator, reports } = await tab(() => undefined);
+    const page = await navigator.navigate({ operation: "read", url: `${server.origin}/drops` });
+    expect(reports.count()).toBe(1);
+    expect(page, JSON.stringify(page)).toMatchObject({ outcome: "blocked", reason: expect.stringContaining("the page did not load") });
+    expect(page.status).toBeUndefined();
+  });
+
+  it.concurrent("takes no answer from a script's request for the same address", async () => {
+    const { read } = await tab(() => undefined);
+    expectUnknown(await read("/asks-itself"), "Asks itself");
+    expect(asked["GET /asks-itself"]).toBe(2);
+  });
+
+  it.concurrent("takes no answer from a frame's request for the same address", async () => {
+    const { read } = await tab(() => undefined);
+    expectUnknown(await read("/frames-itself"), "Frames itself");
+    expect(asked["POST /frames-itself"]).toBe(1);
+  });
+
+  it.concurrent("does not wait for a request when only the address changed inside the page", async () => {
+    let started = 0;
+    const { read } = await tab((reports) => {
+      started = Date.now();
+      reports.release();
+    });
+    await read("/plain?part");
+    expectUnknown(await read("/plain?part#part"), "Plain");
+    // Three seconds at most for the browser to go quiet, and not the five the wait for a request takes.
+    expect(Date.now() - started).toBeLessThan(4_500);
+  });
+});
+
 // ------------------------------------------------------------ the command
 
 describe("navvi mcp, before anything starts", () => {
@@ -1352,8 +1604,8 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     const page = await read(`${site.origin}/worker`);
     // The page itself asked for nothing outside the grant; its worker did, while the page was loading. Neither
     // browser reports the worker's request as the page's today: WORKER_OUTCOME says what each does.
-    expect(page).toMatchObject({ source: `${site.origin}/worker`, title: "Worker", outcome: WORKER_OUTCOME[browser] });
-    expect(page.refused).toEqual(WORKER_OUTCOME[browser] === "partial" ? [outsider.origin] : undefined);
+    expect(page, JSON.stringify(page)).toMatchObject({ source: `${site.origin}/worker`, title: "Worker", outcome: WORKER_OUTCOME[browser] });
+    expect(page.refused, JSON.stringify(page)).toEqual(WORKER_OUTCOME[browser] === "partial" ? [outsider.origin] : undefined);
     // The worker ran and reached its own origin after its other request was stopped.
     expect(site.seen).toContain("GET /worker-ran");
     await settle(500);

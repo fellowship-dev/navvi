@@ -91,6 +91,40 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
 
 const answerOf = (response: Response | null): Opened["response"] => (response === null ? null : { url: response.url(), status: response.status(), robots: response.headers()["x-robots-tag"] });
 
+/**
+ * `READ_PAGE`, and the status the document it ran in says it was answered with. One evaluation, so both are of one
+ * document. The status is the page's own word: it can rule a response out, and is never the answer by itself.
+ */
+const READ_PAGE_AND_STATUS = `[${READ_PAGE}, performance.getEntriesByType("navigation")[0]?.responseStatus]`;
+
+/** What the tab reported since it was last asked to open a page. */
+interface Attempt {
+  askedAt: number;
+  /** The last request of the first navigation reported: the request itself, or the last redirect after it. */
+  request?: Request;
+  /** When the tab showed something new: a document, or another address inside one. */
+  shownAt: number[];
+  loaded: boolean;
+}
+const newAttempt = (): Attempt => ({ askedAt: Date.now(), shownAt: [], loaded: false });
+
+/** The request a navigation began with, before any redirect. */
+function firstOf(request: Request): Request {
+  let first = request;
+  for (let before = first.redirectedFrom(); before !== null; before = first.redirectedFrom()) first = before;
+  return first;
+}
+
+/** Resolves with null when the work fails or takes longer than the limit. */
+async function within<T>(work: Promise<T>, limitMs: number): Promise<T | null> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([work.catch(() => null), new Promise<null>((done) => (timer = setTimeout(() => done(null), limitMs)))]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** How long a Chromium tab may take to show what the read before left it going to. */
 const TAB_SETTLE_TIMEOUT_MS = 5_000;
 
@@ -123,6 +157,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
   /** The last request of that navigation: `sentOn` itself, or the last redirect after it. Its answer is the document's. */
   let sentOnLast: Request | undefined;
   let onSentOn: () => void = () => undefined;
+  let attempt = newAttempt();
   /** How many loads the tab has reported. */
   let loads = 0;
   /** For each navigation whose document the tab has shown, named by its first request: how many loads had been reported when it was shown. */
@@ -158,6 +193,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
   page.on("framenavigated", (frame) => {
     if (frame !== page.mainFrame()) return;
     awaited = undefined;
+    attempt.shownAt.push(Date.now());
     // The question that was open is about this document. The next is asked before anything else is reported.
     const answer = expecting;
     const then = loads;
@@ -166,15 +202,14 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       (response) => {
         // No response: the address changed inside one document, or the document is the answer to no request the tab still had.
         if (response === null) return;
-        let first = response.request();
-        for (let before = first.redirectedFrom(); before !== null; before = first.redirectedFrom()) first = before;
-        shownAt.set(first, then);
+        shownAt.set(firstOf(response.request()), then);
       },
       () => undefined,
     );
   });
   page.on("load", () => {
     loads += 1;
+    attempt.loaded = true;
   });
   if (socketNote !== undefined) {
     page.on("console", (message) => {
@@ -194,6 +229,8 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       } else if (sentOn !== undefined) {
         // A redirect of the navigation the page started: the document is the answer to its last request.
         sentOnLast = request;
+      } else {
+        attempt.request = request;
       }
       lastDocument = request.url();
       documents.push(request.url());
@@ -212,6 +249,41 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     const limit = Date.now() + TAB_SETTLE_TIMEOUT_MS;
     while (awaited !== undefined && Date.now() < limit) await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
     awaited = undefined;
+  }
+
+  /**
+   * The answer to the document the tab showed, for when Playwright gave none. The browser can show a document before
+   * it reports the request for it; Playwright then no longer joins the two. The request is reported a moment later,
+   * and nothing in that report says which document it was for. So its answer is taken only when it can be no other:
+   *
+   * - the tab showed one document since it was asked to open the page, and nothing else;
+   * - the request began after the tab was asked and before that document was shown, so it is not of the page before
+   *   or of a page this one went on to;
+   * - its answer came whole, from the address the document has;
+   * - its status is the one the document itself says it was answered with, so it is not a redirect on the way.
+   *
+   * Otherwise null: a status that is not known is better than another page's.
+   */
+  async function lateAnswer(of: Attempt, address: string, ownStatus: unknown): Promise<Opened["response"]> {
+    const [shownAt] = of.shownAt;
+    // Without a load nothing was fetched: the address changed inside the document the tab already showed.
+    if (shownAt === undefined || !of.loaded) return null;
+    const limit = Date.now() + CAPTURE_TIMEOUT_MS;
+    while (of.shownAt.length === 1 && Date.now() < limit) {
+      const request = of.request;
+      if (request !== undefined) {
+        if (request.failure() !== null) return null;
+        const response = await within(request.response(), limit - Date.now());
+        if (response !== null && response.status() === ownStatus && withoutFragment(response.url()) === withoutFragment(address)) {
+          const began = firstOf(request).timing().startTime;
+          if (began < of.askedAt || began > shownAt) return null;
+          const whole = await within(response.finished().then(() => true), ARRIVAL_POLL_MS);
+          if (whole === true && request === of.request && of.shownAt.length === 1) return answerOf(response);
+        }
+      }
+      await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
+    }
+    return null;
   }
 
   /** The tab or its browser is no longer there: a crash, a kill, or a provider that ended the session. */
@@ -236,6 +308,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       documents.length = 0;
       sentOn = undefined;
       sentOnLast = undefined;
+      attempt = newAttempt();
       const left = new Promise<null>((done) => (onSentOn = () => done(null)));
       // A page that sends the tab on while it loads never finishes loading: the read goes on with where it was sent.
       const loading = page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
@@ -249,18 +322,11 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     let failure = "";
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
     let sentOnAnswer: Opened["response"] = null;
-    /** Resolves with null when the work fails or takes longer than the limit. */
-    const within = async <T>(work: Promise<T>, limitMs: number): Promise<T | null> => {
-      let timer: NodeJS.Timeout | undefined;
-      try {
-        return await Promise.race([work.catch(() => null), new Promise<null>((done) => (timer = setTimeout(() => done(null), limitMs)))]);
-      } finally {
-        clearTimeout(timer);
-      }
-    };
+    /** Set when Playwright gave no response for the page that was asked for: the status that page says it was answered with. */
+    let unanswered: { ownStatus: unknown } | undefined;
     /** When the page the tab was sent to must have loaded; set when the read first waits for it. */
     let deadline: number | undefined;
-    for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
+    for (let asked = 1; asked <= CAPTURE_ATTEMPTS && content === undefined; asked++) {
       // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
       await options.quiet();
       /** The navigation the page started that the answer and the text are of; a newer one means both are taken again. */
@@ -295,15 +361,19 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       let timer: NodeJS.Timeout | undefined;
       try {
         // One evaluation gives the address, the title, the text and the links, so they are of one document.
-        const answer = page.evaluate(READ_PAGE);
+        const noResponse = opened.response === null && taking === undefined;
+        const answer = page.evaluate<unknown>(noResponse ? READ_PAGE_AND_STATUS : READ_PAGE);
         answer.catch(() => undefined);
         const late = new Promise<never>((_, expired) => {
           timer = setTimeout(() => expired(new Error("the tab was between two documents and showed neither")), CAPTURE_TIMEOUT_MS);
         });
-        const taken = parsePageContent(await Promise.race([answer, late]));
+        const said = await Promise.race([answer, late]);
+        const [pageSaid, ownStatus] = noResponse && Array.isArray(said) ? (said as unknown[]) : [said];
+        const taken = parsePageContent(pageSaid);
         // The page sent the tab on while the text was taken: the text is the old page's, so it is taken again.
         if (sentOn !== taking || (sentOn !== undefined && !arrived())) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
         content = taken;
+        if (noResponse) unanswered = { ownStatus };
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.
         failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
@@ -314,11 +384,12 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     // Nothing was read: the result is about the last address the tab was sent to.
     if (content === undefined) return failed(failure);
     const shown = originOf(content.url) !== null ? content.url : page.url();
+    const late = unanswered === undefined ? null : await lateAnswer(attempt, shown, unanswered.ownStatus);
     // The status is the one of the document that was read: the response is for its address, and the tab was
     // sent there once. A page that loaded itself again has a second document at that address; its status is not known.
     const loads = documents.filter((document) => withoutFragment(document) === withoutFragment(shown)).length;
     // After the page sent the tab on, the response that counts is the one to that request.
-    const response = sentOnAnswer ?? opened.response;
+    const response = sentOnAnswer ?? opened.response ?? late;
     const answered = response !== null && withoutFragment(response.url) === withoutFragment(shown) && loads === 1;
     return {
       url: originOf(shown) !== null ? shown : (lastDocument ?? url),
