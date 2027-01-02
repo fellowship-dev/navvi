@@ -121,44 +121,56 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
   /** The last request of that navigation: `sentOn` itself, or the last redirect after it. Its answer is the document's. */
   let sentOnLast: Request | undefined;
   let onSentOn: () => void = () => undefined;
-  /** The navigations whose document the tab has shown, with a load finished since; each is named by its first request. */
-  const loaded = new WeakSet<Request>();
-  /** The question that is open now: which document the tab shows next. */
-  let expecting: Promise<Response | null> | undefined;
+  /** How many loads the tab has reported. */
+  let loads = 0;
+  /** For each navigation whose document the tab has shown, named by its first request: how many loads had been reported when it was shown. */
+  const shownAt = new WeakMap<Request, number>();
+  /** The question that is open now: which request the next document the tab shows is the answer to. */
+  let expecting: Promise<Response | null>;
   /**
    * Which request a document is the answer to is asked of Playwright, which keeps the two together. The order of
-   * the events does not say: the browser reports requests and documents on two paths, and a request that takes the
+   * the reports does not say: the browser reports requests and documents on two paths, and a request that takes the
    * tab away can be reported before the document and the load of the page that made it. A load counted from the
    * moment of that request was then the sender's own, and the page the tab was sent to was read before it had loaded.
    *
-   * The question is asked before each document is shown, so none is missed: once here, and again as each is shown.
-   * It is answered when a load has followed the document. No time limit: the read that waits has its own.
+   * One question is open at a time. It is asked before the document it is about is shown, here and again as each
+   * document is shown, so none is missed, and it is answered when that document is shown, so none is left waiting
+   * for a load that does not come. No time limit: nothing waits for the answer but a read, which has its own.
    */
   function expectDocument(): void {
-    const asked = page.waitForNavigation({ waitUntil: "load", timeout: 0 });
+    const asked = page.waitForNavigation({ waitUntil: "commit", timeout: 0 });
     expecting = asked;
-    asked.then(
-      (response) => {
-        // No response: the address changed inside one document, or the document was the answer to no request.
-        if (response === null) return;
-        let first = response.request();
-        for (let before = first.redirectedFrom(); before !== null; before = first.redirectedFrom()) first = before;
-        loaded.add(first);
-      },
-      () => {
-        // A navigation that failed showed no document, so nothing asked again for it. A tab that is gone is not asked.
-        if (expecting === asked && !page.isClosed()) expectDocument();
-      },
-    );
+    asked.catch(() => {
+      // A navigation that failed showed no document, so nothing asked again for it. A tab that is gone is not asked.
+      if (expecting === asked && !page.isClosed()) expectDocument();
+    });
   }
   expectDocument();
-  /** The tab shows the page it was last sent to by a page, and a load has finished since. */
-  const arrived = (): boolean => sentOn !== undefined && loaded.has(sentOn);
+  /** The tab has shown the page it was last sent to by a page, and has reported a load since. Documents and loads are reported on one path, in the order they happened. */
+  const arrived = (): boolean => {
+    const then = sentOn === undefined ? undefined : shownAt.get(sentOn);
+    return then !== undefined && loads > then;
+  };
   page.on("framenavigated", (frame) => {
     if (frame !== page.mainFrame()) return;
     awaited = undefined;
-    // The question that was open has this document; the next one is asked for before anything else is reported.
+    // The question that was open is about this document. The next is asked before anything else is reported.
+    const answer = expecting;
+    const then = loads;
     expectDocument();
+    answer.then(
+      (response) => {
+        // No response: the address changed inside one document, or the document is the answer to no request the tab still had.
+        if (response === null) return;
+        let first = response.request();
+        for (let before = first.redirectedFrom(); before !== null; before = first.redirectedFrom()) first = before;
+        shownAt.set(first, then);
+      },
+      () => undefined,
+    );
+  });
+  page.on("load", () => {
+    loads += 1;
   });
   if (socketNote !== undefined) {
     page.on("console", (message) => {
