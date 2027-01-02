@@ -69,7 +69,7 @@ export interface NavigateResult {
   receipt?: CloseReceipt;
 }
 
-export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000 } as const;
+export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000, pageChars: 20_000 } as const;
 
 const ABOUT_BLANK = "about:blank";
 

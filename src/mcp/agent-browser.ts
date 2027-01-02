@@ -108,16 +108,21 @@ function text(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-/** agent-browser keeps this many bytes of a response's headers, counts 48 for each header, and leaves the rest out without saying so. */
+/**
+ * agent-browser keeps this many bytes of a response's headers and counts 48 for each header. It clips the value that
+ * does not fit, which fills the budget, and drops every header after it, without saying so.
+ */
 const HEADERS_KEPT_BYTES = 16 * 1024;
 const HEADER_OVERHEAD_BYTES = 48;
+/** It clips a header's name at this many bytes. Two names clipped to the same one become one header, and the budget then looks unspent. */
+const HEADER_NAME_BYTES = 256;
 
 /** The robots header among the headers agent-browser recorded: undefined when there was none, null when they are not there or not all there. */
 export function robotsHeaderIn(headers: unknown): string | undefined | null {
   if (typeof headers !== "object" || headers === null) return null;
   const pairs = Object.entries(headers);
   const kept = pairs.reduce((sum, [name, value]) => sum + HEADER_OVERHEAD_BYTES + Buffer.byteLength(name) + Buffer.byteLength(text(value)), 0);
-  if (kept >= HEADERS_KEPT_BYTES - HEADER_OVERHEAD_BYTES) return null;
+  if (kept >= HEADERS_KEPT_BYTES - HEADER_OVERHEAD_BYTES || pairs.some(([name]) => Buffer.byteLength(name) >= HEADER_NAME_BYTES)) return null;
   const found = pairs.find(([name]) => name.toLowerCase() === "x-robots-tag");
   return found === undefined ? undefined : text(found[1]);
 }

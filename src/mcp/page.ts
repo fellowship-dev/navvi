@@ -11,7 +11,8 @@ import { LIMITS } from "./navigator.js";
  * Chromium and in Camoufox:
  *
  * - The text is what the body renders. A body that is not rendered has none,
- *   whatever its markup holds.
+ *   whatever its markup holds. An element is rendered when it or its content
+ *   has a box.
  * - The links are the rendered `a[href]` elements with an http or https
  *   address, in the order the document has them, each address resolved by the
  *   browser against the page and its `<base>`.
@@ -22,11 +23,18 @@ import { LIMITS } from "./navigator.js";
  * It cuts at the limits in `LIMITS` itself, so the whole of a very large page
  * never crosses over, and says what it cut: a length is measured before the
  * cut, not guessed from what is left. Of `page` it sends one item and one
- * character more than the limit, and `parsePageContent` does the cut. The address and the title come from the
- * same document as the text. The answer is a JSON string.
+ * character more than the limit, and `parsePageContent` does the cut. The
+ * address and the title come from the same document as the text. The answer is
+ * a JSON string.
  */
 export const READ_PAGE = `(() => {
-  const rendered = (element) => element !== null && element.getClientRects().length > 0;
+  const rendered = (element) => {
+    if (element === null || element.getClientRects().length > 0) return element !== null;
+    // An element with display: contents has no box, and its content may have some.
+    const content = document.createRange();
+    content.selectNodeContents(element);
+    return content.getClientRects().length > 0;
+  };
   const squeeze = (value) => String(value || "").replace(/\\s+/g, " ").trim();
   const body = document.body;
   const text = rendered(body) ? String(body.innerText || "").trim() : "";
@@ -42,8 +50,11 @@ export const READ_PAGE = `(() => {
   const attribute = (element, name) => squeeze(element.getAttribute(name)).slice(0, ${LIMITS.tagChars} + 1);
   const stated = (selector, name) => upTo(Array.from(document.querySelectorAll(selector)).map((tag) => attribute(tag, name)).filter(Boolean), ${LIMITS.tags});
   const address = (element) => {
-    const href = squeeze(element.getAttribute("href"));
-    try { return (href && new URL(href, document.baseURI).href).slice(0, ${LIMITS.tagChars} + 1); } catch { return href.slice(0, ${LIMITS.tagChars} + 1); }
+    // As written: the parser trims it, and a space inside it is part of the address.
+    const href = String(element.getAttribute("href") || "");
+    let resolved = href.trim();
+    try { if (resolved) resolved = new URL(href, document.baseURI).href; } catch {}
+    return resolved.slice(0, ${LIMITS.tagChars} + 1);
   };
   let page = null;
   try {
@@ -114,44 +125,61 @@ function parsePageFacts(value: unknown): PageFacts | undefined {
     return text !== undefined && (level === 1 || level === 2 || level === 3) ? { level, text } : undefined;
   });
   const words = Number.isSafeInteger(said.words) && (said.words as number) >= 0 ? (said.words as number) : undefined;
-  return {
-    ...(language !== undefined ? { language } : {}),
-    ...(canonical !== undefined ? { canonical } : {}),
-    ...(robotsTag !== undefined ? { robotsTag } : {}),
-    ...(alternates !== undefined ? { alternates } : {}),
-    ...(headings !== undefined ? { headings } : {}),
-    ...(words !== undefined ? { words } : {}),
-    ...(cut.length > 0 ? { cut: [...new Set(cut)] } : {}),
-  };
+  return { language, canonical, robotsTag, alternates, headings, words, cut: cut.length > 0 ? [...new Set(cut)] : undefined };
 }
 
+/** Kept free of `LIMITS.pageChars` for the word count, the names of the fields and what `cut` says. */
+const PAGE_RESERVED_CHARS = 1_500;
+
 /**
- * Adds the `X-Robots-Tag` header of the response the page was read from.
- * `header` is its value, undefined when that response had none, and null when
- * the browser did not say: then the result says "unknown", because an absent
- * field means there was none.
+ * Adds the `X-Robots-Tag` header of the response the page was read from, and
+ * holds the whole to `LIMITS.pageChars`. `header` is its value, undefined when
+ * that response had none, and null when the browser did not say: then the
+ * result says "unknown", because an absent field means there was none.
+ *
+ * The fields are filled in a fixed order, the shortest and most asked for
+ * first, each up to the first value that does not fit. The word count stays.
  */
 export function withRobotsHeader(page: PageFacts | undefined, header: string | undefined | null): { page?: PageFacts } {
   if (page === undefined) return {};
-  if (header === null) return { page: { ...page, robotsHeader: "unknown" } };
+  const cut = [...(page.cut ?? [])];
   // A header sent more than once arrives as one value, joined with a line break or a comma.
-  const value = (header ?? "").split("\n").map((part) => part.trim()).filter(Boolean).join(", ");
-  if (value === "") return { page };
-  const cut = value.length > LIMITS.tagChars ? [...(page.cut ?? []), `the robots header was cut at ${LIMITS.tagChars} characters`] : page.cut;
-  return { page: { ...page, robotsHeader: value.slice(0, LIMITS.tagChars), ...(cut !== undefined ? { cut } : {}) } };
+  const value = header === null ? "unknown" : (header ?? "").split("\n").map((part) => part.trim()).filter(Boolean).join(", ");
+  if (value.length > LIMITS.tagChars) cut.push(`the robots header was cut at ${LIMITS.tagChars} characters`);
+
+  let left = LIMITS.pageChars - PAGE_RESERVED_CHARS;
+  const fit = <T>(values: T[] | undefined, what: string): T[] | undefined => {
+    if (values === undefined) return undefined;
+    const over = values.findIndex((one) => (left -= JSON.stringify(one).length + 1) < 0);
+    if (over < 0) return values;
+    // What did not fit takes no room from the next field.
+    left += JSON.stringify(values[over]).length + 1;
+    cut.push(`${what}${over > 0 ? ` after the first ${over}` : ""}: left out, because page is held to ${LIMITS.pageChars} characters`);
+    return over > 0 ? values.slice(0, over) : undefined;
+  };
+  const language = fit(page.language === undefined ? undefined : [page.language], "the language")?.[0];
+  const canonical = fit(page.canonical, "the canonical addresses");
+  const robotsTag = fit(page.robotsTag, "the robots tags");
+  const robotsHeader = fit(value === "" ? undefined : [value.slice(0, LIMITS.tagChars)], "the robots header")?.[0];
+  const headings = fit(page.headings, "the headings");
+  const alternates = fit(page.alternates, "the alternates");
+  return { page: { language, canonical, robotsTag, robotsHeader, headings, alternates, words: page.words, cut: cut.length > 0 ? cut : undefined } };
 }
+
+/** An answer longer than this is not parsed. It is several times what a page at every limit gives; only a page that answers in the script's place, or one with addresses of many thousand characters, goes over. */
+const ANSWER_CHARS = 5_000_000;
 
 /**
  * Reads the script's answer. The script runs where the page's own code runs,
  * so the answer is checked like anything else a page says: an answer that is
- * not an object is an empty page, a field of the wrong type is left empty, and
- * nothing in it is an error.
+ * not an object, or is far too long, is an empty page, a field of the wrong
+ * type is left empty, and nothing in it is an error.
  */
 export function parsePageContent(answer: unknown): PageContent {
   let value: unknown = answer;
   if (typeof value === "string") {
     try {
-      value = JSON.parse(value);
+      value = value.length > ANSWER_CHARS ? undefined : JSON.parse(value);
     } catch {
       value = undefined;
     }

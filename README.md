@@ -260,14 +260,16 @@ the page gives it: nothing is judged, and no address in it is requested.
 | `language` | The `lang` of the `<html>` tag. | 2,000 characters |
 | `canonical` | The address of every `<link rel="canonical">`, resolved against the page. | 100, each 2,000 characters |
 | `robotsTag` | The content of every `<meta name="robots">`. A tag for one crawler, such as `googlebot`, is not read. | 100, each 2,000 characters |
-| `robotsHeader` | The `X-Robots-Tag` header of the page's response. `unknown` when the browser did not say which response the page came from, or not all of its headers. | 2,000 characters |
+| `robotsHeader` | The `X-Robots-Tag` header of the page's response. `unknown` when the browser did not say which response the page came from, and with agent-browser also when that response has about 16 KB of headers or more, or a header name of 256 bytes or more: it then leaves headers out. | 2,000 characters |
 | `alternates` | The language and address of every `<link rel="alternate" hreflang>`. | 100, each value 2,000 characters |
 | `headings` | Level and text of each `h1`, `h2` and `h3` that is rendered and has text. | 100, each 200 characters |
 | `words` | The words of the whole visible text, separated by white space, counted before the text is cut. | |
 
 A field the page does not state, or leaves empty, is absent. A tag the page has
-twice is there twice. When something was over its limit, `cut` in `page` says
-what. That does not change the outcome, which is about the page's text and links.
+twice is there twice. `page` as a whole is held to 20,000 characters of JSON,
+filled in this order: language, canonical addresses, robots tag and header,
+headings, alternates; the word count is always there. When something was over a
+limit, `cut` in `page` says what, also when a whole field was left out. That does not change the outcome, which is about the page's text and links.
 When `page` itself is missing from a page that was read, it could not be read.
 
 **The provider.** `--provider` says where the browser runs, and it is
