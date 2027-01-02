@@ -61,6 +61,11 @@ export interface Gateway {
    * or after `QUIET_LIMIT_MS`. A driver waits for it between a page's load and
    * taking its text, so what a page asks for as it loads has been asked, and
    * reported by the browser, before the page is judged.
+   *
+   * The clock alone never ends the wait. Once the time has passed the gateway
+   * reads its sockets, and what had arrived by then, also while this process
+   * stood still, counts as new. Past the limit it reads all that was waiting,
+   * and then the wait ends.
    */
   quiet(): Promise<void>;
   close(): Promise<void>;
@@ -92,6 +97,20 @@ export const RESOLVE_TIMEOUT_MS = 10_000;
 export const QUIET_MS = 500;
 /** How long a page that keeps asking can hold its own read. */
 export const QUIET_LIMIT_MS = 3_000;
+/** How many connections the system holds for the gateway until it accepts them. */
+const BACKLOG = 511;
+/**
+ * Past that limit, how many turns of the event loop may bring something new before the wait ends anyway: a page that
+ * never stops asking must not hold its read. A turn accepts one connection and the next one reads it. Linux holds one
+ * connection more than it is told and macOS up to half as many more, so this covers all that waited when the limit passed.
+ */
+export const QUIET_LIMIT_TURNS = 2 * BACKLOG;
+/**
+ * For each this many open connections, the browser's and those to sites, one more turn has to bring nothing new. A turn
+ * can end after the first 1,024 events, and the next one goes on with the others. A connection can be two events, to read
+ * and to write, which leaves room in each turn for more than 500 of the process's own.
+ */
+export const SOCKETS_PER_TURN = 250;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
@@ -100,23 +119,32 @@ const TLS_HANDSHAKE = 22;
 
 type Verdict = { ok: true; address: string } | { ok: false; status: 403 | 502 };
 
-/** The gateway's time limits; a test shortens them. */
+/** The gateway's limits; a test shortens them. */
 export interface GatewayTimes {
   resolveTimeoutMs?: number;
   firstByteMs?: number;
   quietMs?: number;
   quietLimitMs?: number;
+  quietLimitTurns?: number;
+  socketsPerTurn?: number;
 }
 
 export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, times: GatewayTimes = {}): Promise<Gateway> {
-  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS } = times;
+  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS, quietLimitTurns = QUIET_LIMIT_TURNS, socketsPerTurn = SOCKETS_PER_TURN } = times;
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
+  /** The connections plain http requests go out on, also while Node keeps them for the next request. */
+  const plain = new Set<Duplex>();
   let current: { hosts: Set<string>; pending: Set<Promise<Verdict>> } | undefined;
-  /** When the last request arrived, and how many are waiting for their decision. */
+  /** How many connections and requests have arrived, when the last one did, and how many requests are waiting for their decision. */
+  let arrivals = 0;
   let lastArrival = 0;
   let deciding = 0;
+  const arrived = () => {
+    arrivals += 1;
+    lastArrival = Date.now();
+  };
   /** Known once the port is; nothing is served before that. */
   let loopbackCanaryUrl = "";
 
@@ -163,7 +191,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     const refuse = (status: number) => {
       res.writeHead(status, { "content-length": "0", connection: "close" }).end();
     };
-    lastArrival = Date.now();
+    arrived();
     void (async () => {
       let url: URL;
       try {
@@ -193,6 +221,11 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       }
       headers.host = url.host;
       const upstream = http.request({ host: verdict.address, port: url.port || 80, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false, timeout: UPSTREAM_TIMEOUT_MS });
+      upstream.on("socket", (socket) => {
+        if (plain.has(socket)) return;
+        plain.add(socket);
+        socket.once("close", () => plain.delete(socket));
+      });
       upstream.on("response", (answer) => {
         res.writeHead(answer.statusCode ?? 502, answer.statusMessage, answer.rawHeaders);
         answer.pipe(res);
@@ -208,12 +241,17 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     });
   });
 
+  // Node closes a connection that has been idle for a few seconds, from a timer. When this process stood still, that one
+  // too can run before the sockets are read, and a request waiting on the connection would be lost. The browser is the
+  // only client: it closes the connections it no longer wants, and `close` ends the rest.
+  server.keepAliveTimeout = 0;
+
   server.on("connect", (req: http.IncomingMessage, client: Duplex, head: Buffer) => {
     const refuse = (status: number, text: string) => {
       client.end(`HTTP/1.1 ${status} ${text}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);
     };
     client.on("error", () => client.destroy());
-    lastArrival = Date.now();
+    arrived();
     void (async () => {
       let target: URL;
       try {
@@ -279,13 +317,15 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   });
 
   server.on("connection", (socket) => {
+    // Its request is read a turn of the event loop later, at the earliest.
+    arrived();
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
   });
 
   await new Promise<void>((ready, failed) => {
     server.once("error", failed);
-    server.listen(0, "127.0.0.1", ready);
+    server.listen(0, "127.0.0.1", BACKLOG, ready);
   });
   const { port } = server.address() as AddressInfo;
   loopbackCanaryUrl = `http://127.0.0.1:${port}${LOOPBACK_CANARY_PATH}`;
@@ -306,13 +346,28 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     },
     quiet: async () => {
       const called = Date.now();
+      let turnsPastLimit = 0;
       for (;;) {
         const now = Date.now();
         // While a request waits for its decision the browser is not done asking.
         const quietAt = (deciding > 0 ? now : Math.max(lastArrival, called)) + quietMs;
         const wait = Math.min(quietAt, called + quietLimitMs) - now;
-        if (wait <= 0) return;
-        await new Promise((done) => setTimeout(done, wait));
+        if (wait > 0) {
+          await new Promise((done) => setTimeout(done, wait));
+          continue;
+        }
+        // When this process stood still, the timer can run before what arrived meanwhile is read. The event loop reads
+        // the sockets between a timer and the next `setImmediate`; only when that brought nothing is the browser quiet.
+        const before = arrivals;
+        let empty = 0;
+        // The most that were open at any time: a turn may close those it read and leave the others.
+        let open = 0;
+        do {
+          open = Math.max(open, sockets.size + plain.size);
+          await new Promise((done) => setImmediate(done));
+        } while (arrivals === before && ++empty <= open / socketsPerTurn);
+        if (arrivals === before) return;
+        if (Date.now() - called >= quietLimitMs && ++turnsPastLimit >= quietLimitTurns) return;
       }
     },
     close: () =>

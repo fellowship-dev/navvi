@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import net from "node:net";
@@ -9,7 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { robotsHeaderIn } from "../src/mcp/agent-browser.js";
-import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_MS, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
+import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_LIMIT_TURNS, QUIET_MS, RESOLVE_TIMEOUT_MS, SOCKETS_PER_TURN, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent, withRobotsHeader } from "../src/mcp/page.js";
@@ -108,6 +109,24 @@ function tunnel(gateway: Gateway, endpoint: string, path = "/tides"): Promise<{ 
     socket.on("error", failed);
   });
 }
+
+/**
+ * Holds this process, the gateway's own, still while another one connects to the gateway's port, once for each URL, and
+ * sends its request; for an empty URL it only connects. With `open`, a connection of the test's own, it sends the first
+ * request on that one. It ends when the system shows all of it waiting on the port, and `longer` ms after that. Nothing
+ * runs here until then, so all of it is unread.
+ */
+function standStill(gateway: Gateway, urls: string[], open?: net.Socket, longer = 0): void {
+  const args = [resolve(REPO, "tests/stand-still.mjs"), new URL(gateway.url).port, String(open?.localPort ?? "-"), String(longer), ...urls];
+  // The other process writes to the connection itself, as its descriptor 3: this one could not finish a write while it waits.
+  const descriptor = (open as unknown as { _handle: { fd: number } } | undefined)?._handle.fd;
+  execFileSync(process.execPath, args, { timeout: 30_000, stdio: ["ignore", "ignore", "inherit", ...(descriptor === undefined ? [] : [descriptor])] });
+}
+
+/** Lets the event loop go round: sockets are read, and what waits for that goes on. No time passes on a test's clock. */
+const turns = async (count = 10): Promise<void> => {
+  for (let turn = 0; turn < count; turn += 1) await new Promise((done) => setImmediate(done));
+};
 
 describe("the gateway", () => {
   let gateway: Gateway;
@@ -268,6 +287,7 @@ describe("the gateway", () => {
       void quick.quiet().then(() => (took = Date.now() - started));
       for (let ms = 10; ms <= 2_000; ms += 10) {
         await vi.advanceTimersByTimeAsync(10);
+        await turns();
         if (took !== undefined) return took;
         // Answered before the clock goes on, so no request is left on its way when the test ends.
         if (asksAt(ms)) expect((await viaGateway(quick, `${site.origin}/tides`)).status).toBe(200);
@@ -318,13 +338,173 @@ describe("the gateway", () => {
     void slow.quiet().then(() => (quiet = true));
     // Counting arrivals alone, the moment would have come after 100.
     await vi.advanceTimersByTimeAsync(1_000);
+    await turns();
     expect(quiet).toBe(false);
     resolveName();
     expect((await undecided).status).toBe(403);
     await vi.advanceTimersByTimeAsync(100);
+    await turns();
     expect(quiet).toBe(true);
     await slow.close();
     expect(site.seen.length).toBe(before);
+  });
+
+  describe("when its own process has stood still", () => {
+    /** To where a real timer could run. Never in the middle of reading sockets: a `setImmediate` from there comes before they are read again. */
+    const outOfCallback = () => turns(1);
+    /** A connection of the test's own that the gateway has accepted: it has answered on it. */
+    const accepted = async (stood: Gateway) => {
+      const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
+      onTestFinished(() => void socket.destroy());
+      const answered = new Promise((done, failed) => socket.once("data", done).once("error", failed));
+      socket.write(`GET ${CANARY_URL} HTTP/1.1\r\nHost: navvi-gateway.invalid\r\n\r\n`);
+      await answered;
+      await outOfCallback();
+      return socket;
+    };
+    /** A gateway with 200 ms of quiet and a limit of 1,000, and what it did, in order: read a request, by its name, or said it is quiet. */
+    const still = async (quietLimitTurns?: number) => {
+      testClock();
+      const order: string[] = [];
+      const names = ["one", ...Array.from({ length: 119 }, (_, index) => `other-${index}`)];
+      const stood = await startGateway(
+        parseGrant(names.map((name) => `http://${name}.example`)),
+        async (host) => {
+          order.push(host.replace(".example", ""));
+          // Refused, so nothing is connected.
+          return ["127.0.0.1"];
+        },
+        { quietMs: 200, quietLimitMs: 1_000, quietLimitTurns },
+      );
+      onTestFinished(() => stood.close());
+      await outOfCallback();
+      const quiet = stood.quiet().then(() => void order.push("quiet"));
+      return { stood, order, quiet, urls: names.map((name) => `http://${name}.example/`) };
+    };
+
+    it("reads a request that was already waiting before it says it is quiet, and waits again", async () => {
+      const { stood, order, quiet, urls } = await still();
+      standStill(stood, urls.slice(0, 1));
+      // The wait is over before anything was read: the timer runs first.
+      vi.advanceTimersByTime(200);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(199);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(1);
+      await quiet;
+      expect(order).toEqual(["one", "quiet"]);
+    });
+
+    it("reads a request that was waiting on a connection opened before", async () => {
+      const { stood, order, quiet, urls } = await still();
+      standStill(stood, urls.slice(0, 1), await accepted(stood));
+      vi.advanceTimersByTime(200);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(199);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(1);
+      await quiet;
+      expect(order).toEqual(["one", "quiet"]);
+    });
+
+    it("reads a request on a connection that has been idle for longer than Node keeps one open", async () => {
+      // Node closes an idle connection from a timer of its own, after five seconds unless told otherwise. Here it starts
+      // from 100 ms, to which some versions add a second of their own, so standing still for longer than both is quick;
+      // standing still for longer yet changes nothing.
+      const create = http.createServer;
+      const short = { keepAliveTimeout: 100, keepAliveTimeoutBuffer: 0 } as http.ServerOptions;
+      let server: http.Server | undefined;
+      const spy = vi.spyOn(http, "createServer").mockImplementationOnce(((listener: http.RequestListener) => (server = create(short, listener))) as typeof http.createServer);
+      onTestFinished(() => spy.mockRestore());
+      const { stood, order, quiet, urls } = await still();
+      const socket = await accepted(stood);
+      standStill(stood, urls.slice(0, 1), socket, 1_500);
+      vi.advanceTimersByTime(200);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(200);
+      await quiet;
+      expect(order).toEqual(["one", "quiet"]);
+      // None at all: a longer one would be the same fault after a longer stall.
+      expect(server?.keepAliveTimeout).toBe(0);
+    });
+
+    it("counts a connection that was waiting, before its request has come", async () => {
+      const { stood, order, quiet } = await still();
+      standStill(stood, [""]);
+      vi.advanceTimersByTime(200);
+      await turns();
+      vi.advanceTimersByTime(199);
+      await turns();
+      expect(order).toEqual([]);
+      vi.advanceTimersByTime(1);
+      await quiet;
+      expect(order).toEqual(["quiet"]);
+    });
+
+    it("reads every request that was waiting when its limit has passed too, and then waits no longer", async () => {
+      const { stood, order, quiet, urls } = await still();
+      standStill(stood, urls);
+      vi.advanceTimersByTime(1_000);
+      await quiet;
+      expect(order).toHaveLength(121);
+      expect(order.at(-1)).toBe("quiet");
+    });
+
+    it("says it is quiet past its limit although every turn still brings something new", async () => {
+      const { stood, order, quiet, urls } = await still(20);
+      standStill(stood, urls.slice(0, 50));
+      vi.advanceTimersByTime(1_000);
+      await quiet;
+      // Each turn accepts one connection and reads the one before: after twenty, nineteen requests, and more are waiting.
+      expect(order.indexOf("quiet")).toBe(19);
+      // What it has when nothing is set covers the connections macOS can hold for the port, the longest queue, and the last one's request.
+      expect(QUIET_LIMIT_TURNS).toBeGreaterThan(1.5 * 511 + 1);
+    });
+
+    it("looks once more for every so many open connections, because one turn may not read them all", async () => {
+      testClock();
+      let reached: () => void = () => undefined;
+      // A site that never answers: each request keeps two connections open, the browser's and the one to the site.
+      const silent = await listen(() => reached());
+      const busy = await startGateway(parseGrant([silent.origin], ["127.0.0.1"]), undefined, { quietMs: 200, quietLimitMs: 1_000, socketsPerTurn: 10 });
+      const proxy = new URL(busy.url);
+      const asked: http.ClientRequest[] = [];
+      onTestFinished(async () => {
+        for (const request of asked) request.destroy();
+        await busy.close();
+        await silent.close();
+      });
+      for (let count = 0; count < 20; count += 1) {
+        const arrived = new Promise<void>((done) => (reached = done));
+        const request = http.get({ host: proxy.hostname, port: proxy.port, path: `${silent.origin}/`, agent: false });
+        request.on("error", () => undefined);
+        asked.push(request);
+        await arrived;
+      }
+      await outOfCallback();
+      let looked = 0;
+      let quiet = false;
+      const look = () => {
+        if (quiet) return;
+        looked += 1;
+        setImmediate(look);
+      };
+      const said = busy.quiet().then(() => (quiet = true));
+      // The browser's connections close as the gateway looks: what was open when it began still counts.
+      for (const request of asked) request.destroy();
+      vi.advanceTimersByTime(200);
+      setImmediate(look);
+      await said;
+      // Forty connections: once, and once more for every ten.
+      expect(looked).toBe(5);
+      // What it has when nothing is set: a turn has room for two events of each.
+      expect(2 * SOCKETS_PER_TURN).toBeLessThan(1_024 / 2);
+    });
   });
 });
 
