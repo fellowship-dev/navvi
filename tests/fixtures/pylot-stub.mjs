@@ -14,7 +14,7 @@
 //               request carries
 //   auth-<id>.log  the `authorization` header of every request it received
 //   release-<name>  a test creates this file to let go of something the plan
-//               holds (`holdsUp`, `holdsListing`)
+//               holds (`holdsUp`, `holdsListing`, `holdsDown`)
 //
 // A box's navvi is one of two things. By default a made-up one that answers
 // the three MCP methods the provider uses and keeps a cookie like a browser
@@ -252,7 +252,8 @@ async function main(argv) {
     return console.log(JSON.stringify({ ...record, remainingSeconds: box.state === "ready" ? Math.max(0, Math.floor((Date.parse(box.expiresAt) - Date.now()) / 1000)) : 0 }));
   }
   if (command === "down") {
-    if (plan.downTakesMs) await new Promise((tick) => setTimeout(tick, plan.downTakesMs));
+    // `holdsDown`: Pylot was asked to stop the box and has not answered yet, until the test lets go.
+    if (plan.holdsDown) await held("down");
     if (plan.downFails) fail(plan.downFails);
     if (box.state !== "terminated") {
       // `downLeaves`: the state a stop leaves the box in; `downOmits`: what the record of the stop lacks.

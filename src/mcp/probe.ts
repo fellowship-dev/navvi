@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { connectDevTools } from "./attach.js";
 import { PROBE_TEXT, PROBE_URL } from "./gateway.js";
-import { ProviderError, type CloseCause, type HostRequest, type HostedProvider, type LaunchRequest, type Provider, type ProviderSession } from "./provider.js";
+import { ProviderError, type CloseCause, type CloseReceipt, type HostRequest, type HostedProvider, type LaunchRequest, type Provider, type ProviderSession } from "./provider.js";
 
 /**
  * What a provider can do beyond reading a page, found out by trying it on live
@@ -71,6 +71,11 @@ async function driven(provider: Provider, request: LaunchRequest): Promise<Probe
   }
 }
 
+/** Throws when a machine the probe started was not confirmed ended: a capability is not reported over a machine that may still be running, and its receipt says how to stop it. */
+function confirmed(receipt: CloseReceipt, before = ""): void {
+  if (receipt.browser !== "ended") throw new ProviderError(`${receipt.provider}: ${before}a machine the probe started was not confirmed ended (${receipt.reason})`);
+}
+
 /** A session of a provider that hosts navvi, read through its tool: the only thing such a session gives. */
 async function hosted(provider: HostedProvider, request: HostRequest): Promise<ProbeSession> {
   const session = await provider.launch(request);
@@ -81,14 +86,13 @@ async function hosted(provider: HostedProvider, request: HostRequest): Promise<P
         const result = await navvi.navigate({ operation: "read", url });
         return { text: result.text ?? "", failure: result.text === undefined ? (result.reason ?? result.outcome) : undefined };
       },
-      close: async () => {
-        // A capability is not reported over a machine that may still be running.
-        const receipt = await session.close(PROBE);
-        if (receipt.browser !== "ended") throw new ProviderError(`${provider.name}: a machine the probe started was not confirmed ended (${receipt.reason})`);
-      },
+      close: async () => void confirmed(await session.close(PROBE)),
     };
   } catch (error) {
-    await session.close(PROBE);
+    // The machine is closed before the failure is passed on, and a close that was not confirmed is said with it.
+    const receipt = await session.close(PROBE);
+    const why = error instanceof Error ? error.message : String(error);
+    confirmed(receipt, `${why}; and `);
     throw error;
   }
 }

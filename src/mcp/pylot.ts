@@ -538,12 +538,17 @@ export function pylot(options: PylotOptions): HostedProvider {
         };
         if (up.code !== 0 || !UUID.test(id)) {
           const left = /Starting ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/.exec(up.stderr)?.[1];
-          throw new ProviderError(`pylot did not start a box on ${request.account}: ${firstLine(up)}. ${await leftBehind(left)}. No other provider, route or recipe was tried`);
+          const failure = `pylot did not start a box on ${request.account}: ${firstLine(up)}. ${await leftBehind(left)}. No other provider, route or recipe was tried`;
+          // Said here as well as in the failure: the caller that asked may have stopped waiting, and the box may be running.
+          request.log(`${PYLOT}: ${failure}`);
+          throw new ProviderError(failure);
         }
         const seen = await look(cli, id, waits.controlMs);
         const record = seen.record;
         if (record === undefined || Number.isNaN(Date.parse(record.createdAt ?? "")) || Number.isNaN(Date.parse(record.expiresAt ?? ""))) {
-          throw new ProviderError(`pylot started box ${id} and its record ${record === undefined ? `could not be read (${seen.why ?? "no reason given"})` : "gives no lease"}, so its lease is not known. ${await leftBehind(id)}. No other provider, route or recipe was tried`);
+          const failure = `pylot started box ${id} and its record ${record === undefined ? `could not be read (${seen.why ?? "no reason given"})` : "gives no lease"}, so its lease is not known. ${await leftBehind(id)}. No other provider, route or recipe was tried`;
+          request.log(`${PYLOT}: ${failure}`);
+          throw new ProviderError(failure);
         }
         const box = { route, port, createdAt: Date.parse(record.createdAt!), expiresAt: Date.parse(record.expiresAt!), askedAt, stage };
         request.log(`${PYLOT}: box ${id} was started on ${request.account}; its lease ends at ${new Date(Date.parse(record.expiresAt!)).toISOString()}`);

@@ -59,7 +59,11 @@ export async function runMcp(options: McpOptions): Promise<void> {
     const log = (line: string): void => void options.stderr.write(`navvi mcp: ${line}\n`);
     // The one provider that was named. When it fails the read fails; no other provider and no browser on this machine is tried.
     const relay = new Relay({ grant, start: () => provider.launch({ browser: options.browser, account, allowOrigins: options.allowOrigins, allowPrivateHosts: options.allowPrivateHosts, log }) });
-    return serve(options, relay, grant, `${options.browser} beside navvi on ${provider.name}:${account}`, (cause) => relay.stop(cause), async () => undefined);
+    return serve(options, relay, grant, `${options.browser} beside navvi on ${provider.name}:${account}`, (cause) => {
+      // Said before the wait: stopping a box takes seconds, and a box that is still starting is waited for first.
+      log("stopping; the session's box is being stopped");
+      return relay.stop(cause);
+    }, async () => undefined);
   }
   const gateway = await startGateway(grant);
   const request = launchRequest(gateway, grant, { browser: options.browser, account, headed: options.headed });

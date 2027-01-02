@@ -417,18 +417,21 @@ describe("a read through the box", () => {
     const named = provider(stub);
     const relay = new Relay({ grant: GRANT, start: () => named.launch(request()) });
     expect((await relay.navigate({ operation: "read", url: "https://example.com/links" })).links![0]!.ref).toBe("p1-l1");
-    // A refusal before the browser changes nothing: the page last read and its link are still there.
+    // A refusal before the browser changes nothing: the page last read is still the page, and its link can still be followed.
     expect(await relay.navigate({ operation: "read", url: "https://elsewhere.example/" })).toMatchObject({ outcome: "denied" });
     expect(await relay.navigate({ operation: "follow" })).toMatchObject({ outcome: "denied", source: "https://example.com/links" });
+    const [one] = stub.boxes();
+    expect(await relay.navigate({ operation: "follow", ref: "p1-l1" })).toMatchObject({ outcome: "complete", source: `https://example.com/from-box-${one!.id}` });
+    expect((await relay.navigate({ operation: "read", url: "https://example.com/links" })).links![0]!.ref).toBe("p3-l1");
     // The browser in the box failed: its navvi ended it and is back at the start, and so is this server.
     const crashed = await relay.navigate({ operation: "read", url: "https://example.com/crash" });
     expect(crashed).toMatchObject({ outcome: "blocked", receipt: { provider: "local-process" } });
     const [box] = stub.boxes();
     const asked = stub.asked(box!.id).length;
-    expect(await relay.navigate({ operation: "follow", ref: "p1-l1" })).toEqual({ outcome: "denied", source: "about:blank", reason: '"p1-l1" is not a link of the page last read; read the page again and use a ref from that result' });
+    expect(await relay.navigate({ operation: "follow", ref: "p3-l1" })).toEqual({ outcome: "denied", source: "about:blank", reason: '"p3-l1" is not a link of the page last read; read the page again and use a ref from that result' });
     expect(stub.asked(box!.id)).toHaveLength(asked);
     // The box is still the session: the next read goes to it.
-    expect((await relay.navigate({ operation: "read", url: "https://example.com/links" })).links![0]!.ref).toBe("p2-l1");
+    expect((await relay.navigate({ operation: "read", url: "https://example.com/links" })).links![0]!.ref).toBe("p4-l1");
     expect(stub.boxes()).toHaveLength(1);
     await relay.close({ by: "navvi", reason: "the test was done" });
   });
@@ -690,7 +693,7 @@ describe("the server stopping while a box is starting", () => {
   });
 
   it("waits for a close that is under way, and answers with its receipt", async () => {
-    stub.plan({ downTakesMs: 700 });
+    stub.plan({ holdsDown: true });
     const named = provider(stub);
     const relay = new Relay({ grant: GRANT, start: () => named.launch(request()) });
     expect((await relay.navigate(read)).outcome).toBe("complete");
@@ -699,7 +702,9 @@ describe("the server stopping while a box is starting", () => {
     // The close has let go of the session and Pylot has not stopped the box yet.
     const [box] = stub.boxes();
     expect(box!.state).toBe("ready");
-    const receipt = await relay.stop({ by: "navvi", reason: "the server stopped" });
+    const stopping = relay.stop({ by: "navvi", reason: "the server stopped" });
+    stub.release("down");
+    const receipt = await stopping;
     expect(stub.box(box!.id).state).toBe("terminated");
     expect(receipt).toMatchObject({ session: box!.id, endedBy: "caller", browser: "ended" });
     expect((await closing).receipt).toEqual(receipt);
@@ -738,6 +743,18 @@ describe("the capability probe on a provider that hosts navvi", () => {
       expect(stub.argv(box.id).slice(1)).toEqual(["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", new URL(PROBE_URL).origin]);
       expect(stub.asked(box.id).filter((method) => method === "tools/call").length).toBeGreaterThan(0);
     }
+  });
+
+  it("names the box that was left when it could not look and the stop was not confirmed either", async () => {
+    stub.plan({ installExit: 1, installSays: "npm error network request to the registry failed", downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    const failed = await probeHosted(provider(stub), { browser: "chromium", account: ACCOUNT }).then(
+      () => "",
+      (error: Error) => error.message,
+    );
+    const [box] = stub.boxes();
+    expect(failed).toContain("navvi could not be installed in the box (exit code 1)");
+    expect(failed).toContain(`a machine the probe started was not confirmed ended`);
+    expect(failed).toContain(`down ${box!.id}`);
   });
 
   it("does not answer over a box that was not confirmed stopped", async () => {
@@ -938,10 +955,30 @@ describe("the server, with a client that gives up before the box is ready", () =
   });
 });
 
+describe("the server, with a client that gave up on a start that then fails", () => {
+  it("says on stderr at once which box was left and how to stop it, though nobody reads the tool result", async () => {
+    stub.plan({ holdsUp: true, upFails: "The connection to the Worker failed (ECONNRESET)", upLeavesBox: true, downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    const { client, stderr } = await connectPylot(stub, { origins: ["https://example.com"] });
+    try {
+      await expect(client.callTool({ name: "navigate", arguments: { operation: "read", url: "https://example.com/" } }, undefined, { timeout: 1_000 })).rejects.toThrow(/timed out/i);
+      // The client has stopped waiting and stays connected. The start fails now, leaves a box, and its stop is not confirmed.
+      stub.release("up");
+      await until(() => stub.boxes().length === 1 && stderr().includes("did not confirm that it stopped"));
+      const [box] = stub.boxes();
+      expect(stderr()).toContain(`navvi mcp: pylot: pylot did not start a box on cloudflare/browser-box: The connection to the Worker failed (ECONNRESET). Box ${box!.id} was started, and Pylot did not confirm that it stopped (Cloudflare did not confirm shutdown of this devbox); if it runs, it runs until its lease ends; stop it with: ${stub.command} devbox --provider cloudflare down ${box!.id}`);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
 describe("the server, when the client leaves in the middle", () => {
-  const gone = async (client: Client, stderr: () => string, said: RegExp): Promise<void> => {
-    // Closing the client ends the server's stdin; the server's last words are on its stderr.
-    await client.close();
+  /** The client leaves; once the server says it is stopping, what the stand-in holds is let go, and the server's last words are waited for. */
+  const gone = async (client: Client, stderr: () => string, held: string, said: RegExp): Promise<void> => {
+    const leaving = client.close();
+    await until(() => stderr().includes("navvi mcp: stopping"));
+    stub.release(held);
+    await leaving;
     await until(() => said.test(stderr()), 10_000).catch(() => undefined);
   };
 
@@ -950,11 +987,11 @@ describe("the server, when the client leaves in the middle", () => {
     const call = (operation: string) => client.callTool({ name: "navigate", arguments: { operation, url: "https://example.com/" } }, undefined, { timeout: 30_000 });
     expect((await call("read")).structuredContent).toMatchObject({ outcome: "complete" });
     const [box] = stub.boxes();
-    // Pylot takes a second over the stop and does not confirm it. The caller asks to close and leaves before the answer.
-    stub.plan({ downTakesMs: 1_000, downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    // Pylot is asked to stop the box and will not confirm it. The caller asks to close and leaves before the answer.
+    stub.plan({ holdsDown: true, downFails: "Cloudflare did not confirm shutdown of this devbox" });
     void call("close").catch(() => undefined);
     await until(() => commands(stub).includes("down"));
-    await gone(client, stderr, /was not confirmed ended/);
+    await gone(client, stderr, "down", /was not confirmed ended/);
     // Nobody read the tool result: the receipt's reason is on stderr, with the box and the command that stops it.
     expect(stderr()).toContain(`navvi mcp: the session ${box!.id} on pylot was not confirmed ended: the caller asked to close; pylot did not confirm that the box stopped (Cloudflare did not confirm shutdown of this devbox)`);
     expect(stderr()).toContain(`down ${box!.id}`);
@@ -965,8 +1002,7 @@ describe("the server, when the client leaves in the middle", () => {
     const { client, stderr } = await connectPylot(stub, { origins: ["https://example.com"] });
     void client.callTool({ name: "navigate", arguments: { operation: "read", url: "https://example.com/" } }, undefined, { timeout: 30_000 }).catch(() => undefined);
     await until(() => commands(stub).includes("up"));
-    setTimeout(() => stub.release("up"), 300);
-    await gone(client, stderr, /was not closed/);
+    await gone(client, stderr, "up", /was not closed/);
     const [box] = stub.boxes();
     expect(stderr()).toContain(`navvi mcp: the session was not closed: a machine was being asked for when the server stopped, and the provider answered: pylot did not start a box on cloudflare/browser-box: The connection to the Worker failed (ECONNRESET). Box ${box!.id} was started, and Pylot did not confirm that it stopped`);
   });
