@@ -392,7 +392,10 @@ describe("the gateway", () => {
       const { stood, order, quiet, urls } = await still();
       const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
       onTestFinished(() => void socket.destroy());
-      await new Promise((done) => socket.once("connect", done));
+      // An answer on it shows that the gateway has accepted it.
+      socket.write(`GET ${CANARY_URL} HTTP/1.1\r\nHost: navvi-gateway.invalid\r\n\r\n`);
+      await new Promise((done) => socket.once("data", done));
+      // Out of the socket's own callback: a real timer never runs in the middle of reading sockets, and neither may the test's.
       await turns();
       // Handed to the system at once, and delivered while this process stands still: it has not read it.
       socket.write(`GET ${urls[0]} HTTP/1.1\r\nHost: one.example\r\n\r\n`);
@@ -440,16 +443,15 @@ describe("the gateway", () => {
         if (order.length > 0 || asked === most) return;
         asked += 1;
         const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
-        socket.on("error", () => undefined);
-        onTestFinished(() => void socket.destroy());
+        // Closed at once, so few are open at a time; it waits on the port all the same.
+        socket.on("error", () => undefined).on("connect", () => socket.destroy());
         setImmediate(ask);
       };
       ask();
       vi.advanceTimersByTime(1_000);
       await quiet;
-      // It ended at its bound: not before, for want of something new, and not after the last one was asked.
-      expect(asked).toBeGreaterThanOrEqual(QUIET_LIMIT_TURNS);
-      expect(asked).toBeLessThan(most);
+      // One before the first turn and one in each: it ended at its bound, not before, for want of something new.
+      expect(asked).toBe(QUIET_LIMIT_TURNS + 1);
     });
   });
 });

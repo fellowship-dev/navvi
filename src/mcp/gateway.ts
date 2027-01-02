@@ -101,10 +101,10 @@ export const QUIET_LIMIT_MS = 3_000;
 const BACKLOG = 511;
 /**
  * Past that limit, how many turns of the event loop may bring something new before the wait ends anyway: a page that
- * never stops asking must not hold its read. A turn accepts one connection and reads it in the next, and Linux holds
- * one more than it is told, so this covers every connection that was waiting when the limit passed.
+ * never stops asking must not hold its read. A turn accepts one connection and the next one reads it. Linux holds one
+ * connection more than it is told and macOS up to half as many more, so this covers all that waited when the limit passed.
  */
-export const QUIET_LIMIT_TURNS = BACKLOG + 2;
+export const QUIET_LIMIT_TURNS = 2 * BACKLOG;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
@@ -338,6 +338,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
         }
         // When this process stood still, the timer can run before what arrived meanwhile is read. The event loop reads
         // the sockets between a timer and the next `setImmediate`; only when that brought nothing is the browser quiet.
+        // One turn reads up to 1,023 sockets that are ready, many more than a browser opens to its proxy.
         const before = arrivals;
         await new Promise((done) => setImmediate(done));
         if (arrivals === before) return;
