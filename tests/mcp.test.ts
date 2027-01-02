@@ -589,6 +589,8 @@ describe("the navigator's outcomes", () => {
   it("holds a text up to its limit, says so from the first part, and never cuts a character in two", async () => {
     const { navigator } = make({
       "https://a.example/": { text: "x".repeat(LIMITS.heldChars + 7) },
+      "https://a.example/sign-at-the-limit": { text: `${"x".repeat(399_999)}\u{1F6A2}y` },
+      "https://a.example/space-at-the-cut": { text: `${"x".repeat(20_000)} `, textCut: true },
       "https://a.example/sign": { text: `${"x".repeat(19_999)}\u{1F6A2}y` },
     });
     let part = await read(navigator, "https://a.example/");
@@ -600,6 +602,13 @@ describe("the navigator's outcomes", () => {
     }
     expect(all).toBe(LIMITS.heldChars);
     expect(part).toMatchObject({ outcome: "partial", reason: "the text was cut at 400000 characters" });
+
+    // The same where the held text itself ends, and a space there is part of it.
+    for (const [path, length] of [["sign-at-the-limit", 399_999], ["space-at-the-cut", 20_001]] as const) {
+      const first = await read(navigator, `https://a.example/${path}`);
+      expect(first.textLeft, path).toBe(length - 20_000);
+      expect(first.reason, path).toContain(`the text was cut at ${length} characters`);
+    }
 
     expect(await read(navigator, "https://a.example/sign")).toMatchObject({ text: "x".repeat(19_999), textLeft: 3 });
     expect(await navigator.navigate({ operation: "more" })).toMatchObject({ outcome: "complete", text: "\u{1F6A2}y" });
@@ -672,7 +681,7 @@ describe("what a page says about itself, as data", () => {
 
   it("is not read from an answer far over what the limits allow", () => {
     expect(parsePageContent(JSON.stringify({ text: "x".repeat(4_000_000) })).text).toHaveLength(4_000_000);
-    expect(parsePageContent(JSON.stringify({ text: "x".repeat(5_000_000), page: { words: 1 } }))).toEqual({ url: "", title: "", text: "", textCut: false, links: [], linksCut: false });
+    expect(parsePageContent(JSON.stringify({ text: "x".repeat(8_000_000), page: { words: 1 } }))).toEqual({ url: "", title: "", text: "", textCut: false, links: [], linksCut: false });
   });
 
   it("tells a robots header that was not there from one the browser did not report", () => {
@@ -1196,6 +1205,8 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(await navigate({ operation: "more" })).toMatchObject({ outcome: "denied", reason: expect.stringContaining("no more text") });
     expect(await navigate({ operation: "follow", ref: link.ref })).toMatchObject({ outcome: "complete", source: `${site.origin}/tides` });
 
+    // A sign of two places at the very end of what is held is left out whole.
+    expect(await read(`${site.origin}/sign-at-the-limit`)).toMatchObject({ outcome: "partial", textLeft: 379_999, reason: expect.stringContaining("the text was cut at 399999 characters") });
     const endless = await read(`${site.origin}/endless`);
     expect(endless).toMatchObject({ outcome: "partial", textLeft: 380_000, reason: expect.stringContaining("the text was cut at 400000 characters") });
   }, 60_000);

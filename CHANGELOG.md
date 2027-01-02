@@ -29,9 +29,9 @@ One compiler, Jev first.
   page does not state is absent, a duplicate tag is shown twice, and a header
   the browser did not report is `unknown`. `page` is held to 20,000 characters
   and says what it left out. Nothing more is requested.
-- **Long pages are read to the end.** A result of `navvi mcp` holds 20,000
+- **Long pages are read past the first part.** A result of `navvi mcp` holds 20,000
   characters of text; until now the rest was out of reach. `textLeft` says how
-  many are left and the new operation `more` gives the next part, from the page
+  many of those read are left and the new operation `more` gives the next part, from the page
   as it was read and without another request. Up to 400,000 characters are held.
 - **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
   is no default provider and no fallback. `local-process`, the browser the

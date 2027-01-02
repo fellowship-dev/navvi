@@ -121,6 +121,8 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
       case "/tide-in-japanese":
         // 300,000 characters of three bytes each: far more than a pipe passes on at once.
         return send(200, html("潮", `<p>${"潮の満ち引き".repeat(50_000)}</p>`), { "content-type": "text/html; charset=utf-8" });
+      case "/sign-at-the-limit":
+        return send(200, html("Sign", `<p>${"x".repeat(399_999)}\u{1F6A2}y</p>`));
       case "/endless":
         return send(200, html("Endless", `<p>${"x".repeat(450_000)}</p>`));
       case "/long":

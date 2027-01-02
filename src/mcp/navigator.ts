@@ -59,7 +59,7 @@ export interface NavigateResult {
   status?: number;
   title?: string;
   text?: string;
-  /** How many characters of the page's text come after `text`; `more` gives the next part. Absent when none is left. */
+  /** How many characters of the text that is held come after `text`, counted as JavaScript counts them; `more` gives the next part. Absent when none is left. */
   textLeft?: number;
   /** Absent from the parts `more` gives: the links came with the page, and their refs still work. */
   links?: LinkRecord[];
@@ -89,11 +89,16 @@ interface HeldText {
   reasons: string[];
 }
 
-/** Takes the next part. A part never ends inside a character that takes two places. */
+/** Where a cut at `limit` falls, so that it is never inside a character that takes two places. `READ_PAGE` cuts by the same rule. */
+function cutAt(text: string, limit: number): number {
+  if (text.length <= limit) return text.length;
+  return /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit;
+}
+
+/** Takes the next part. */
 function takePart(held: HeldText): { text: string; textLeft?: number; reasons: string[] } {
   const { text, at } = held;
-  let end = Math.min(at + LIMITS.textChars, text.length);
-  if (end < text.length && /[\uD800-\uDBFF]/.test(text.charAt(end - 1))) end -= 1;
+  const end = cutAt(text, at + LIMITS.textChars);
   held.at = end;
   const left = text.length - end;
   const part = text.slice(at, end);
@@ -113,8 +118,8 @@ export interface NavigatorOptions {
  * The policy between the tool and the browser. It refuses what the grant does
  * not cover before a driver is asked, names links so a caller can follow one
  * without writing a selector, and turns a capture into one of four outcomes.
- * It holds the text of the page last read, so a long one is read to its end as
- * it was, with nothing asked of the site again.
+ * It holds the text of the page last read, so a long one is read on as
+ * it was, up to `LIMITS.heldChars`, with nothing asked of the site again.
  * One page at a time: calls are queued.
  */
 export class Navigator {
@@ -240,8 +245,9 @@ export class Navigator {
       if (link.cut === true || label.length > LIMITS.linkTextChars) labelsCut += 1;
       links.push({ ref, text: label.slice(0, LIMITS.linkTextChars), url: link.url, granted: isGranted(grant, link.url) });
     }
-    const whole = capture.text.trim();
-    const text = whole.slice(0, LIMITS.heldChars);
+    // A text that was cut was trimmed before: a space at its end is where the cut fell.
+    const whole = capture.textCut === true ? capture.text : capture.text.trim();
+    const text = whole.slice(0, cutAt(whole, LIMITS.heldChars));
     // The driver says when it cut; a length over the limit says so for a driver that did not.
     const textCut = capture.textCut === true || whole.length > LIMITS.heldChars;
     // A WebSocket is held to the origin it would reach over http.
@@ -252,7 +258,7 @@ export class Navigator {
     }))];
 
     const reasons: string[] = [];
-    if (text === "") reasons.push("the page has no visible text");
+    if (text.trim() === "") reasons.push("the page has no visible text");
     if (refused.length > 0) reasons.push(`the page asked for ${refused.length === 1 ? "an origin" : "origins"} outside the grant, which ${refused.length === 1 ? "was" : "were"} refused`);
     if (unreached.length > 0) reasons.push(`the page asked for ${unreached.join(", ")}, which is granted but resolves to a private address or did not resolve within ten seconds, and was refused`);
     if (textCut) reasons.push(`the text was cut at ${text.length} characters`);
