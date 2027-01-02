@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { BrowserName } from "../input/schema.js";
 import type { BrowserFate } from "./driver.js";
 import type { NavigateRequest, NavigateResult } from "./navigator.js";
-import { sessionKeys, sessionSecret, type GuestConfig } from "./pylot-guest.js";
+import { proofOf, sessionKeys, sessionSecret, type GuestConfig } from "./pylot-guest.js";
 import { OWN_BROWSERS, ProviderError, type CloseCause, type CloseReceipt, type EndedBy, type Expiry, type HostRequest, type HostedNavvi, type HostedProvider, type HostedSession } from "./provider.js";
 
 /**
@@ -27,8 +27,9 @@ import { OWN_BROWSERS, ProviderError, type CloseCause, type CloseReceipt, type E
  *
  * The way in is `pylot devbox forward`, which carries HTTP to the one port a
  * recipe declares and is refused without the operator's token. `pylot-guest`
- * puts the stdio of `navvi mcp` behind that port, and answers only to a secret
- * the two sides derive from a key exchange, so it is never sent or stored.
+ * puts the stdio of `navvi mcp` behind that port, and answers only to messages
+ * proved with a secret the two sides derive from a key exchange. The secret
+ * itself is never sent or stored.
  */
 export const PYLOT = "pylot";
 
@@ -105,9 +106,14 @@ export function plain(text: string): string {
     .slice(0, 300);
 }
 
-/** The first thing a failed command said, without its `error:` and Pylot's progress lines: a line for a message, not a log. */
+/**
+ * What a failed command said went wrong, as a line for a message, not a log:
+ * the last line Pylot marked `error:`, and when there is none, the first line
+ * that is not its progress (`Starting <id>`, `Turn <id>`).
+ */
 function firstLine(said: Said): string {
-  const line = `${said.stderr}\n${said.stdout}`.split("\n").map((part) => part.trim()).find((part) => part !== "" && !part.startsWith("Turn ") && !part.startsWith("Starting ")) ?? `exit code ${said.code}`;
+  const lines = `${said.stderr}\n${said.stdout}`.split("\n").map((part) => part.trim()).filter((part) => part !== "");
+  const line = [...lines].reverse().find((part) => /^error:/i.test(part)) ?? lines.find((part) => !part.startsWith("Turn ") && !part.startsWith("Starting ")) ?? `exit code ${said.code}`;
   return plain(line.replace(/^error:\s*/i, ""));
 }
 
@@ -205,6 +211,8 @@ class PylotSession implements HostedSession {
   private readonly stopping = new AbortController();
   private forward: ChildProcess | undefined;
   private calls = 0;
+  /** How many messages were sent to the box: each is proved with its own count. */
+  private sent = 0;
 
   constructor(
     readonly id: string,
@@ -293,15 +301,16 @@ class PylotSession implements HostedSession {
     const within = (limitMs: number): AbortSignal => AbortSignal.any([this.stopping.signal, AbortSignal.timeout(limitMs)]);
     const rpc = async (method: string, params: unknown, limitMs: number, notification = false): Promise<unknown> => {
       if (secret === undefined) {
-        // The guest's public half; with this side's private half it gives the secret the guest answers to.
+        // The guest's public half; with this side's private half it gives the secret both sides prove messages with.
         const shown = await fetch(`${url}/key`, { signal: within(limitMs) });
         if (!shown.ok) throw new Error(`the box answered ${shown.status}`);
         const theirs = ((await shown.json()) as { key?: unknown }).key;
         if (typeof theirs !== "string") throw new Error("the box gave no key");
         secret = sessionSecret(keys.privateKey, theirs);
       }
-      const body = { jsonrpc: "2.0", method, params, ...(notification ? {} : { id: ++this.calls }) };
-      const response = await fetch(`${url}/rpc`, { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: within(limitMs) });
+      const body = JSON.stringify({ jsonrpc: "2.0", method, params, ...(notification ? {} : { id: ++this.calls }) });
+      // The secret stays here: what travels is a count and a digest of this message under it.
+      const response = await fetch(`${url}/rpc`, { method: "POST", headers: { authorization: proofOf(secret, ++this.sent, body), "content-type": "application/json" }, body, signal: within(limitMs) });
       if (!response.ok) throw new Error(`the box answered ${response.status}`);
       const answer = (await response.json()) as { result?: unknown; error?: { message?: string } };
       if (answer.error !== undefined) throw new Error(`${method} was refused: ${plain(answer.error.message ?? "no reason given")}`);
@@ -476,7 +485,8 @@ export function pylot(options: PylotOptions): HostedProvider {
           child.once("close", (code) => {
             clearTimeout(timer);
             stop?.removeEventListener("abort", stopped);
-            done(ended === "" ? { code: code ?? 1, stdout, stderr } : { code: code === 0 || code === null ? 1 : code, stdout, stderr: `error: ${ended}` });
+            // What the command had said stays: the id of a box is in it. Why it was ended comes last, marked as the error.
+            done(ended === "" ? { code: code ?? 1, stdout, stderr } : { code: code === 0 || code === null ? 1 : code, stdout, stderr: `${stderr}\nerror: ${ended}` });
           });
         });
       const untried = `No box was started, and no other provider, route or recipe was tried`;

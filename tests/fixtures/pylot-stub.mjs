@@ -7,17 +7,21 @@
 //   calls.jsonl every command line this stand-in was run with
 //   boxes/      one record per box, the shape `status --json` prints
 //   files/      what `push` copied "into the box"
-//   pushed.jsonl  the contents of every file `push` carried: Pylot's own push
-//               passes them through command lines in the box, so they are as
-//               visible as a command line is
-//   bearer-<id> the secret the made-up navvi of a box answers to
+//   pushed.jsonl  the contents of every file `push` carried, alone or in a
+//               directory: Pylot's own push passes them through command lines
+//               in the box, so they are as visible as a command line is
+//   secret-<id> the secret the made-up navvi of a box derived, which no
+//               request carries
+//   auth-<id>.log  the `authorization` header of every request it received
+//   release-<name>  a test creates this file to let go of something the plan
+//               holds (`holdsUp`, `holdsListing`)
 //
 // A box's navvi is one of two things. By default a made-up one that answers
 // the three MCP methods the provider uses and keeps a cookie like a browser
 // would. With `plan.guest: "real"` it is the repository's own pylot-guest and
 // `navvi mcp`, run on this machine, so a test can go through a real browser.
 import { spawn } from "node:child_process";
-import { createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomUUID } from "node:crypto";
+import { createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomUUID } from "node:crypto";
 import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createTcpServer } from "node:net";
@@ -37,6 +41,10 @@ function fail(message, code = 1) {
 const read = (file, otherwise) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : otherwise);
 const plan = read(join(state, "plan.json"), {});
 const boxFile = (id) => join(state, "boxes", `${id}.json`);
+/** Waits until the test lets go: it creates the file `release-<name>` in the state directory. */
+const held = async (name) => {
+  while (!existsSync(join(state, `release-${name}`))) await new Promise((tick) => setTimeout(tick, 25));
+};
 const save = (box) => (mkdirSync(join(state, "boxes"), { recursive: true }), writeFileSync(boxFile(box.id), JSON.stringify(box)));
 /** Where a path "in the box" is kept on this machine. */
 const inBox = (id, path) => join(state, "files", id, path.replace(/^\/+/, ""));
@@ -105,7 +113,8 @@ async function guest(id, configFile) {
   const own = generateKeyPairSync("x25519");
   const shared = diffieHellman({ privateKey: own.privateKey, publicKey: createPublicKey({ key: Buffer.from(config.key, "base64url"), type: "spki", format: "der" }) });
   const secret = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), "navvi pylot session", 32)).toString("base64url");
-  writeFileSync(join(state, `bearer-${id}`), secret);
+  writeFileSync(join(state, `secret-${id}`), secret);
+  let lastCount = 0;
   // Like a real navvi, it counts its pages from one and names their links by that count.
   let pages = 0;
   let links = new Map();
@@ -116,6 +125,11 @@ async function guest(id, configFile) {
       call = { operation: "read", url: target };
     }
     const url = new URL(call.url);
+    if (url.pathname === "/crash") {
+      // The browser in the box failed: its navvi ended that browser, forgot the page and its links, and says so with a receipt.
+      links = new Map();
+      return { outcome: "blocked", source: url.href, reason: "the browser failed: it crashed", receipt: { provider: "local-process", account: null, session: "local-made-up", endedBy: "navvi", reason: "the browser failed: it crashed", closedAt: new Date().toISOString(), browser: "ended" } };
+    }
     if (url.pathname === "/links") {
       pages += 1;
       links = new Map([[`p${pages}-l1`, `${url.origin}/from-box-${id}`]]);
@@ -137,11 +151,17 @@ async function guest(id, configFile) {
     req.on("end", () => {
       const send = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
       if (req.method === "GET" && req.url === "/key") return send(200, { key: own.publicKey.export({ type: "spki", format: "der" }).toString("base64url") });
-      if (req.method !== "POST" || req.url !== "/rpc" || req.headers.authorization !== `Bearer ${secret}`) {
+      appendFileSync(join(state, `auth-${id}.log`), `${req.headers.authorization ?? ""}\n`);
+      // As pylot-guest does: a count that only goes up, and a digest of the count and the body under the secret.
+      const text = Buffer.concat(chunks).toString("utf8");
+      const proof = /^Navvi-Proof (\d+)\.(.+)$/.exec(req.headers.authorization ?? "");
+      const count = Number(proof?.[1]);
+      if (req.method !== "POST" || req.url !== "/rpc" || proof === null || count <= lastCount || proof[2] !== createHmac("sha256", secret).update(`${count}\n`).update(text).digest("base64url")) {
         said(`refused ${req.method} ${req.url}`);
         return send(404, { error: "not found" });
       }
-      const message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      lastCount = count;
+      const message = JSON.parse(text);
       said(message.method);
       if (message.id === undefined) return send(202, {});
       const result =
@@ -153,9 +173,9 @@ async function guest(id, configFile) {
               ? ((structuredContent) => ({ content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent }))(navigate(message.params.arguments))
               : undefined;
       if (result === undefined) return send(200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
-      // `listsAfterMs`: a navvi that is up and takes this long to answer its first tool listing.
-      const wait = message.method === "tools/list" ? (plan.listsAfterMs ?? 0) : (plan.answersAfterMs ?? 0);
-      setTimeout(() => send(200, { jsonrpc: "2.0", id: message.id, result }), wait);
+      // `holdsListing`: a navvi that is up and does not answer its tool listing until the test lets go.
+      if (message.method === "tools/list" && plan.holdsListing) return void held("listing").then(() => send(200, { jsonrpc: "2.0", id: message.id, result }));
+      setTimeout(() => send(200, { jsonrpc: "2.0", id: message.id, result }), plan.answersAfterMs ?? 0);
     });
   });
   await new Promise((listening) => server.listen(port, "127.0.0.1", listening));
@@ -201,12 +221,17 @@ async function main(argv) {
     };
     // Like Pylot's: the id is chosen and named here, before the box is asked for. A refusal leaves no box under it.
     process.stderr.write(`Starting ${id}\n`);
-    if (plan.upTakesMs) await new Promise((tick) => setTimeout(tick, plan.upTakesMs));
+    // `upSays`: what Pylot says while it waits, before it answers or fails.
+    for (const line of plan.upSays ?? []) process.stderr.write(`${line}\n`);
+    // `holdsUp`: Pylot has named the id and has not answered yet, until the test lets go.
+    if (plan.holdsUp) await held("up");
     if (plan.upFails) {
       if (plan.upLeavesBox) start();
       fail(plan.upFails);
     }
     start();
+    // `upHangsAfterStart`: the box was started, and the command that asked for it never answers.
+    if (plan.upHangsAfterStart) return new Promise(() => setInterval(() => undefined, 60_000));
     return console.log(id);
   }
   if (command === "ls") {
@@ -221,6 +246,7 @@ async function main(argv) {
     return console.log(JSON.stringify({ ...record, remainingSeconds: box.state === "ready" ? Math.max(0, Math.floor((Date.parse(box.expiresAt) - Date.now()) / 1000)) : 0 }));
   }
   if (command === "down") {
+    if (plan.downTakesMs) await new Promise((tick) => setTimeout(tick, plan.downTakesMs));
     if (plan.downFails) fail(plan.downFails);
     if (box.state !== "terminated") {
       // `downLeaves`: the state a stop leaves the box in; `downOmits`: what the record of the stop lacks.
@@ -241,7 +267,11 @@ async function main(argv) {
     if (plan.pushFails) fail(plan.pushFails);
     if (existsSync(inBox(box.id, dest))) fail(`${dest} exists in the devbox`);
     cpSync(source, inBox(box.id, dest), { recursive: true });
-    if (statSync(source).isFile()) appendFileSync(join(state, "pushed.jsonl"), `${JSON.stringify({ dest, contents: readFileSync(source, "utf8") })}\n`);
+    const carried = (from, to) =>
+      statSync(from).isFile()
+        ? appendFileSync(join(state, "pushed.jsonl"), `${JSON.stringify({ dest: to, contents: readFileSync(from, "utf8") })}\n`)
+        : readdirSync(from).forEach((name) => carried(join(from, name), `${to}/${name}`));
+    carried(source, dest);
     return console.log(`Sent to ${dest}`);
   }
   if (command === "submit-exec") {

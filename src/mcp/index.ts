@@ -58,7 +58,7 @@ export async function runMcp(options: McpOptions): Promise<void> {
     if (options.headed) throw new ProviderError(`--provider ${provider.name} runs the browser on another machine, which cannot show it; leave out --headed`);
     const log = (line: string): void => void options.stderr.write(`navvi mcp: ${line}\n`);
     // The one provider that was named. When it fails the read fails; no other provider and no browser on this machine is tried.
-    const relay = new Relay({ start: () => provider.launch({ browser: options.browser, account, allowOrigins: options.allowOrigins, allowPrivateHosts: options.allowPrivateHosts, log }) });
+    const relay = new Relay({ grant, start: () => provider.launch({ browser: options.browser, account, allowOrigins: options.allowOrigins, allowPrivateHosts: options.allowPrivateHosts, log }) });
     return serve(options, relay, grant, `${options.browser} beside navvi on ${provider.name}:${account}`, (cause) => relay.stop(cause), async () => undefined);
   }
   const gateway = await startGateway(grant);
@@ -93,7 +93,7 @@ async function serve(options: McpOptions, navigator: Navigator | Relay, grant: G
       const receipt = await stop({ by: "navvi", reason: "the server stopped" });
       if (receipt !== undefined && receipt.browser !== "ended") options.stderr.write(`navvi mcp: the session ${receipt.session} on ${receipt.provider} was not confirmed ended: ${receipt.reason}\n`);
     } catch (error) {
-      options.stderr.write(`navvi mcp: the session could not be closed: ${error instanceof Error ? error.message : String(error)}\n`);
+      options.stderr.write(`navvi mcp: the session was not closed: ${error instanceof Error ? error.message : String(error)}\n`);
     }
     await server.close().catch(() => undefined);
     await cleanup();

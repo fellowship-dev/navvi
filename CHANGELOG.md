@@ -28,7 +28,8 @@ One compiler, Jev first.
   `navvi mcp` there beside the browser, so the grant is held in the box as it
   is on one machine; the server on this machine relays the tool. The route and
   the recipe are always written, a failed start returns a failure and nothing
-  else is tried. A recipe that holds credentials is refused. Ready is the navvi
+  else is tried. A recipe that holds credentials is refused. What the local
+  server refuses before it asks a browser starts no box. Ready is the navvi
   in the box answering a tool listing, the session ends with the box's lease,
   and `close` stops the box and returns a receipt written from Pylot's own
   record of the stop, which says so when that record is incomplete. The first

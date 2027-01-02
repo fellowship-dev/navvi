@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, timingSafeEqual, type KeyObject } from "node:crypto";
+import { createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, timingSafeEqual, type KeyObject } from "node:crypto";
 import { readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -14,13 +14,16 @@ import { pathToFileURL } from "node:url";
  * message in the body of a `POST /rpc`, and the server's answer to it in the
  * response.
  *
- * It adds no tool and reads no page. Every message needs the session's secret,
- * so another program that can reach the port cannot use the browser. The
- * secret is never sent: the provider and this each make a key pair, exchange
- * the public halves (the provider's in the configuration, this one's at
- * `GET /key`) and derive the same secret from them. It is therefore in no
- * file, no command line and no record of Pylot's. Node built-ins only: it runs
- * before anything else in the box is known to work.
+ * It adds no tool and reads no page. Every message has to be proved to come
+ * from the provider, so another program that can reach the port cannot use
+ * the browser. The proof rests on a secret that is never sent: the provider
+ * and this each make a key pair, exchange the public halves (the provider's
+ * in the configuration, this one's at `GET /key`) and derive the same secret
+ * from them. A message carries a count and a keyed digest of the count and the
+ * body (`proofOf`); a count is accepted once, and only when it is higher than
+ * the last. The secret is therefore in no file, no command line, no request
+ * and no record of Pylot's. Node built-ins only: it runs before anything else
+ * in the box is known to work.
  */
 export interface GuestConfig {
   /** The port Pylot forwards, on every interface: Pylot reaches the box from outside its loopback. */
@@ -54,9 +57,11 @@ export function sessionSecret(own: KeyObject, theirs: string): string {
   return Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), "navvi pylot session", 32)).toString("base64url");
 }
 
-function sameSecret(given: string, secret: string): boolean {
-  const digest = (text: string) => createHash("sha256").update(text).digest();
-  return timingSafeEqual(digest(given), digest(secret));
+const PROOF = /^Navvi-Proof (\d{1,15})\.([A-Za-z0-9_-]{43})$/;
+
+/** The `authorization` header of one message: its count, and the digest of the count and the body under the session's secret. */
+export function proofOf(secret: string, count: number, body: string): string {
+  return `Navvi-Proof ${count}.${createHmac("sha256", secret).update(`${count}\n`).update(body).digest("base64url")}`;
 }
 
 function answer(res: ServerResponse, status: number, body: unknown): void {
@@ -95,22 +100,31 @@ export async function startGuest(config: GuestConfig, stderr: NodeJS.WritableStr
     give(message);
   });
 
+  let lastCount = 0;
   const handle = (req: IncomingMessage, res: ServerResponse): void => {
     // The public half, for the provider to derive the secret. It gives nothing to anyone without the provider's private half.
     if (req.method === "GET" && req.url === "/key") return answer(res, 200, { key: keys.shown });
-    const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
-    // The same answer for a wrong path and a wrong secret: nothing here says which it was.
-    if (req.method !== "POST" || req.url !== "/rpc" || bearer === undefined || !sameSecret(bearer, secret)) {
+    const proof = PROOF.exec(req.headers.authorization ?? "");
+    // The same answer for a wrong path and a wrong proof: nothing here says which it was.
+    if (req.method !== "POST" || req.url !== "/rpc" || proof === null) {
       req.resume();
       return answer(res, 404, { error: "not found" });
     }
+    const count = Number(proof[1]);
+    const digest = createHmac("sha256", secret).update(`${count}\n`);
     const chunks: Buffer[] = [];
     let size = 0;
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
+      digest.update(chunk);
       if (size <= MAX_BODY) chunks.push(chunk);
     });
     req.on("end", () => {
+      const given = Buffer.from(proof[2]!, "base64url");
+      const made = digest.digest();
+      // A message that was seen once proves nothing the second time: the count only goes up.
+      if (given.length !== made.length || !timingSafeEqual(given, made) || count <= lastCount) return answer(res, 404, { error: "not found" });
+      lastCount = count;
       if (size > MAX_BODY) return answer(res, 413, { error: "the message is larger than 1 MiB" });
       let message: { id?: unknown };
       try {

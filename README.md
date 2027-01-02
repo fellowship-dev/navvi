@@ -259,7 +259,7 @@ and the recipe are always written out. It is not in a published release yet:
 run it from a checkout, as [docs/providers.md](docs/providers.md#the-pylot-provider)
 shows. The tool, the grant and the outcomes below are the same. What differs:
 
-- The first `read` waits for the box, about four minutes. An MCP client gives
+- The first `read` that is not refused waits for the box, about four minutes. An MCP client gives
   a tool call a time limit, often 60 seconds: raise it to ten minutes for this
   provider. A client that gives up early gets its own timeout; the server goes
   on starting the same box and answers a later read from it.

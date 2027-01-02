@@ -88,6 +88,27 @@ export function notALink(ref: string | undefined): string {
 
 export const READ_NEEDS_URL = "read needs a url";
 
+/**
+ * What is refused before a browser is asked for anything: an address that is
+ * not one, is not http or https, carries a user name or a password, or is
+ * outside the grant. Answers with the address to read, or with the denial.
+ * The address with a user name or a password is not repeated in the denial.
+ */
+export function admit(grant: Grant, raw: string): { source: string; denied?: undefined } | { denied: NavigateResult } {
+  const denied = (source: string, reason: string): { denied: NavigateResult } => ({ denied: { outcome: "denied", source, reason, granted: [...grant.origins] } });
+  let requested: URL;
+  try {
+    requested = new URL(raw);
+  } catch {
+    return denied(raw, "not a URL");
+  }
+  const source = requested.href;
+  if (originOf(source) === null) return denied(source, "only http and https addresses can be read");
+  if (requested.username || requested.password) return denied(`${requested.origin}${requested.pathname}`, "the address carries a user name or a password");
+  if (!isGranted(grant, source)) return denied(source, `${requested.origin} is not a granted origin`);
+  return { source };
+}
+
 export interface NavigatorOptions {
   grant: Grant;
   /** Asks the provider for a browser session. Called on the first read, and again after `close`. */
@@ -149,16 +170,9 @@ export class Navigator {
 
   private async read(raw: string): Promise<NavigateResult> {
     const { grant } = this.options;
-    let requested: URL;
-    try {
-      requested = new URL(raw);
-    } catch {
-      return this.denied(raw, "not a URL");
-    }
-    const source = requested.href;
-    if (originOf(source) === null) return this.denied(source, "only http and https addresses can be read");
-    if (requested.username || requested.password) return this.denied(`${requested.origin}${requested.pathname}`, "the address carries a user name or a password");
-    if (!isGranted(grant, source)) return this.denied(source, `${requested.origin} is not a granted origin`);
+    const admitted = admit(grant, raw);
+    if (admitted.denied !== undefined) return admitted.denied;
+    const source = admitted.source;
 
     let capture: PageCapture;
     let driver: PageDriver;
