@@ -60,26 +60,26 @@ const CHROMIUM_ARGS = [
  * whatever the home is.
  */
 const CERTIFICATE_STORE = join(".pki", "nssdb");
-/** The certificates and the list of modules. The third file, `key4.db`, holds private keys and stays where it is. */
-const CERTIFICATE_FILES = ["cert9.db", "pkcs11.txt"];
+/** The certificates, and which of them are trusted. The private keys (`key4.db`) and the list of modules, a smart card's for one (`pkcs11.txt`), stay where they are. */
+const CERTIFICATE_FILE = "cert9.db";
 
 /**
- * Copies the user's certificate store into the private home. Without it a page
- * the user's own Chromium opens would be refused here. A copy, so nothing the
- * browser does reaches the user's store; without the keys, so a client
- * certificate in it cannot be used. A store that is missing or cannot be read
- * leaves the browser with the authorities it ships.
+ * Copies the certificates of the user's store into the private home. Without
+ * them a page the user's own Chromium opens would be refused here. A copy, so
+ * nothing the browser does reaches the user's store; without the keys and the
+ * modules, so a client certificate of the user's is not there to be used. A
+ * store that is missing or cannot be read leaves the browser with the
+ * authorities it ships.
  */
 async function copyCertificateStore(home: string): Promise<void> {
   if (process.platform !== "linux") return;
-  const from = join(homedir(), CERTIFICATE_STORE);
+  const from = join(homedir(), CERTIFICATE_STORE, CERTIFICATE_FILE);
   const to = join(home, CERTIFICATE_STORE);
   try {
+    // Anything but a file, a pipe for one, could hold the start.
+    if (!(await stat(from)).isFile()) return;
     await mkdir(to, { recursive: true, mode: 0o700 });
-    for (const file of CERTIFICATE_FILES) {
-      // Anything but a file, a pipe for one, could hold the start.
-      if ((await stat(join(from, file))).isFile()) await copyFile(join(from, file), join(to, file));
-    }
+    await copyFile(from, join(to, CERTIFICATE_FILE));
   } catch {
     await rm(to, { recursive: true, force: true }).catch(() => undefined);
   }

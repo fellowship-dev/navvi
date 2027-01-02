@@ -15,12 +15,12 @@ One compiler, Jev first.
   input field the tool does not have is an input error. Chromium is driven by agent-browser 0.45.1 (Apache-2.0), Camoufox
   by Playwright; the server is built on `@modelcontextprotocol/sdk` 1.32.3 (MIT).
 - **`navvi mcp` on https pages.** Chromium on Linux now trusts the authorities in
-  your `~/.pki/nssdb`, from a copy without its private keys; before, a page your own
+  your `~/.pki/nssdb`, from a copy without its private keys or modules; before, a page your own
   Chromium opens was `blocked` there.
   A grant for `http` no longer opens a tunnel to `https` on the same host and
   port, and a grant for `https` no longer lets a clear-text WebSocket through to
   that port. When a page sends the tab to an address that fails, `reason` names
-  the browser's error. A certificate the browser does not accept is always
+  the browser's error when it reports one. A certificate the browser does not accept is always
   `blocked`; the README says where each browser looks for a company's authority.
 - **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
   is no default provider and no fallback. `local-process`, the browser the

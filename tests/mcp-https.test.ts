@@ -334,6 +334,15 @@ describe("a tunnel through the gateway", () => {
     await expect.poll(() => client.over() && far.over(), { timeout: 4_000 }).toBe(true);
   });
 
+  it("ends both sides at the limit also when the server keeps sending", async () => {
+    far.onSocket = (socket) => {
+      const talk = setInterval(() => socket.write("."), 200);
+      socket.on("close", () => clearInterval(talk));
+    };
+    const client = await open();
+    await expect.poll(() => client.over() && far.over(), { timeout: 4_000 }).toBe(true);
+  });
+
   it("passes everything on in order once the first byte was let through, also what follows an end", async () => {
     const sent = Buffer.concat(Array.from({ length: 200 }, (_, i) => Buffer.alloc(10_000, 65 + (i % 26))));
     const reply = Buffer.concat(Array.from({ length: 200 }, (_, i) => Buffer.alloc(10_000, 97 + (i % 26))));

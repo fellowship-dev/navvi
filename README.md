@@ -238,8 +238,8 @@ There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each
 page's text and links with one script of its own, the same for every page. In
 the Chromium it starts, another reads the error code from Chromium's own error
-page, which no site writes. In Chromium a fixed script also notes the origin of each WebSocket a page or a
-frame opens, because agent-browser does not list those among a page's requests.
+page, which no site writes. In Chromium a fixed script also notes the origin of
+each WebSocket a page or a frame opens, because agent-browser does not list those among a page's requests.
 
 **The provider.** `--provider` says where the browser runs, and it is
 required: there is no default provider and no fallback to another one.
@@ -265,11 +265,12 @@ to a host and a port, and the first byte sent through it says whether it is TLS:
 a grant for `http` does not open `https` on the same host and port, nor the
 reverse. In that one case the proxy has already connected to the port, which the
 other grant allows, and it closes the connection without passing anything on. A
-tunnel through which nothing comes for 30 seconds is closed.
+new tunnel is closed when its first byte has not come within 30 seconds; once it
+is in use it has no such limit.
 
 **Certificates.** An https page is read only when the browser accepts its
 certificate. Otherwise the result is `blocked`, and `reason` carries the
-browser's own error: `ERR_CERT_AUTHORITY_INVALID` (Chromium) or
+browser's own error when it reports one: `ERR_CERT_AUTHORITY_INVALID` (Chromium) or
 `SEC_ERROR_UNKNOWN_ISSUER` (Camoufox) for an authority it does not trust,
 `ERR_CERT_COMMON_NAME_INVALID` or `SSL_ERROR_BAD_CERT_DOMAIN` for a certificate
 of another name. No option turns this check off. To read pages under a company's
@@ -278,7 +279,7 @@ own authority, the browser has to find that authority where it looks:
 | | Chromium | Camoufox |
 |---|---|---|
 | macOS | The system keychain | The system keychain |
-| Linux | The certificate database in your home, `~/.pki/nssdb`, the one a Chromium you start yourself uses. Its certificates, not its private keys, are copied when the browser starts (`certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n <name> -i <file>`) | Its own folder only: a [Firefox policy](https://mozilla.github.io/policy-templates/#certificates--install) with `Certificates.Install` in `distribution/policies.json` under the folder `npx camoufox-js@0.12.0 path` prints. A new download of Camoufox may remove it |
+| Linux | The certificate database in your home, `~/.pki/nssdb`, the one a Chromium you start yourself uses. Its certificates, not its private keys or modules, are copied when the browser starts (`certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n <name> -i <file>`) | Its own folder only: a [Firefox policy](https://mozilla.github.io/policy-templates/#certificates--install) with `Certificates.Install` in `distribution/policies.json` under the folder `npx camoufox-js@0.12.0 path` prints. A new download of Camoufox may remove it |
 
 On Linux neither browser reads the system's list in `/etc/ssl/certs`, and
 Camoufox does not read `~/.pki/nssdb` or a policy in `/etc/firefox`.

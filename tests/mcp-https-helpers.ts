@@ -191,6 +191,9 @@ function has(command: string, args: string[]): boolean {
  */
 const security = (...args: string[]) => run("sudo", ["-n", "perl", "-e", "alarm 30; exec @ARGV", "security", ...args]);
 
+/** What `security` exits with when the keychain has no such item. Any other failure says nothing about the item. */
+const ITEM_NOT_FOUND = 44;
+
 /**
  * macOS: the system keychain, where a device manager puts a company's authority. Both browsers ask it, and it is
  * changed once for both: a CI runner lets root add trust once, and from then on waits for a person.
@@ -204,8 +207,13 @@ const keychain: TrustRoute = async (authority, undoes) => {
   );
   // Undone first: with the certificate gone from the keychain the setting above has nothing to apply to.
   undoes(async () => {
-    const there = await security("find-certificate", "-c", authority.name, store).then(() => true, () => false);
-    if (there) await security("delete-certificate", "-c", authority.name, store);
+    try {
+      await security("find-certificate", "-c", authority.name, store);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === ITEM_NOT_FOUND) return;
+      throw new Error(`could not confirm the removal of "${authority.name}" from ${store}: ${String(error)}`);
+    }
+    await security("delete-certificate", "-c", authority.name, store);
   });
   await security("add-trusted-cert", "-d", "-r", "trustRoot", "-k", store, authority.file);
   return {};

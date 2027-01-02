@@ -231,26 +231,37 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       let established = false;
       upstream.once("connect", () => {
         established = true;
+        upstream.setTimeout(0);
         // Nothing the browser sends is passed on before its first byte has said which origin it is for. Until then
-        // no pipe joins the two sides, so the end of one is passed on here, and the wait has a limit.
+        // no pipe joins the two sides, so whatever ends one ends the other here. The limit is counted once from now:
+        // a site that keeps sending does not extend it.
+        const ends = ["end", "close", "error"] as const;
+        const stopWaiting = () => {
+          clearTimeout(limit);
+          for (const event of ends) {
+            client.off(event, giveUp);
+            upstream.off(event, giveUp);
+          }
+        };
         const giveUp = () => {
+          stopWaiting();
           upstream.destroy();
           client.destroy();
         };
+        const limit = setTimeout(giveUp, firstByteMs);
+        for (const event of ends) {
+          client.on(event, giveUp);
+          upstream.on(event, giveUp);
+        }
         const admit = (first: Buffer) => {
-          client.off("end", giveUp);
-          upstream.off("end", giveUp);
+          stopWaiting();
           const origin = originOf(`${first[0] === TLS_HANDSHAKE ? "https" : "http"}://${target.hostname}:${port}`);
           if (origin === null || !origins.has(origin)) return giveUp();
-          upstream.setTimeout(0);
           // Put back, so the pipe passes on everything, in order, as fast as the other side takes it.
           client.unshift(first);
           upstream.pipe(client);
           client.pipe(upstream);
         };
-        upstream.setTimeout(firstByteMs);
-        client.once("end", giveUp);
-        upstream.once("end", giveUp);
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head.length > 0) admit(head);
         else client.once("data", (first: Buffer) => {
