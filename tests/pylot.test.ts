@@ -332,6 +332,22 @@ describe("ready", () => {
     await session.close({ by: "navvi", reason: "the test was done" });
   });
 
+  it("is closed without waiting out an install that is still under way", async () => {
+    // The install in the box is never let go, and the start would wait a quarter of an hour for it.
+    stub.plan({ holdsInstall: true });
+    const session = await provider(stub).launch(request());
+    const waiting = session.ready().then(() => "ready", () => "not ready");
+    await until(() => commands(stub).includes("wait"));
+    const began = Date.now();
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    expect(Date.now() - began).toBeLessThan(15_000);
+    expect(receipt).toMatchObject({ session: session.id, endedBy: "caller", browser: "ended" });
+    expect(stub.box(session.id).state).toBe("terminated");
+    expect(await waiting).toBe("not ready");
+    // The navvi in the box was never started.
+    expect(commands(stub)).not.toContain("forward");
+  });
+
   it("fails, and stops the box, when the navvi in the box never answers", async () => {
     stub.plan({ guest: "silent" });
     const named = provider(stub, { waits: { readyMs: 2_000 } });

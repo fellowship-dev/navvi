@@ -14,7 +14,8 @@
 //               request carries
 //   auth-<id>.log  the `authorization` header of every request it received
 //   release-<name>  a test creates this file to let go of something the plan
-//               holds (`holdsUp`, `holdsListing`, `holdsDown`)
+//               holds (`holdsUp`, `holdsInstall`, `holdsListing`,
+//               `holdsDown`)
 //
 // A box's navvi is one of two things. By default a made-up one that answers
 // the three MCP methods the provider uses and keeps a cookie like a browser
@@ -309,6 +310,8 @@ async function main(argv) {
   if (command === "wait") {
     const turn = box.turns.find((entry) => entry.id === args[1]);
     if (!turn) fail("No turn matches that ID");
+    // `holdsInstall`: the install in the box has not ended yet, until the test lets go.
+    if (plan.holdsInstall && turn.run[0] === "sh") await held("install");
     process.stdout.write(`${turn.output ?? ""}\n`);
     return process.exit(turn.exec?.exitCode ?? 0);
   }
