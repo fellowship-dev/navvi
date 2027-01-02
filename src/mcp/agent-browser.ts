@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,7 +29,7 @@ import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
  * agent-browser runs with its own empty home directory and a cleaned
  * environment, so a configuration file or a `NO_PROXY` variable on this
  * machine cannot add a route around the gateway. On Linux one thing of the real
- * home is in it: the certificate store, see `CERTIFICATE_STORE`.
+ * home is copied into it: the certificate store, see `copyCertificateStore`.
  */
 
 /** Chromium sends loopback requests direct unless its proxy bypass list says otherwise. */
@@ -56,11 +56,34 @@ const CHROMIUM_ARGS = [
 
 /**
  * Where Chromium on Linux looks, under its home, for the certificate
- * authorities this machine's user added. Without it in the private home, a page
- * the user's own Chromium opens would be refused here. On macOS the keychain is
- * asked, whatever the home is.
+ * authorities this machine's user added. On macOS it asks the keychain,
+ * whatever the home is.
  */
-const CERTIFICATE_STORE = ".pki";
+const CERTIFICATE_STORE = join(".pki", "nssdb");
+/** The certificates and the list of modules. The third file, `key4.db`, holds private keys and stays where it is. */
+const CERTIFICATE_FILES = ["cert9.db", "pkcs11.txt"];
+
+/**
+ * Copies the user's certificate store into the private home. Without it a page
+ * the user's own Chromium opens would be refused here. A copy, so nothing the
+ * browser does reaches the user's store; without the keys, so a client
+ * certificate in it cannot be used. A store that is missing or cannot be read
+ * leaves the browser with the authorities it ships.
+ */
+async function copyCertificateStore(home: string): Promise<void> {
+  if (process.platform !== "linux") return;
+  const from = join(homedir(), CERTIFICATE_STORE);
+  const to = join(home, CERTIFICATE_STORE);
+  try {
+    await mkdir(to, { recursive: true, mode: 0o700 });
+    for (const file of CERTIFICATE_FILES) {
+      // Anything but a file, a pipe for one, could hold the start.
+      if ((await stat(join(from, file))).isFile()) await copyFile(join(from, file), join(to, file));
+    }
+  } catch {
+    await rm(to, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
 
 const COMMAND_TIMEOUT_MS = 60_000;
 /** The statuses a browser follows to another address. */
@@ -70,8 +93,11 @@ export const IDLE_TIMEOUT_MS = 5 * 60_000;
 const IDLE_TIMEOUT = `${IDLE_TIMEOUT_MS / 60_000}m`;
 /** Where Chromium is when a navigation got no page to show. */
 const ERROR_PAGE = "chrome-error:";
-/** What Chromium's error page is about, as it names it itself: `net::ERR_CERT_AUTHORITY_INVALID`. Asked only on that page, which no site writes. */
-const ERROR_CODE = "String(globalThis.loadTimeDataRaw?.errorCode ?? '')";
+/**
+ * What Chromium's error page is about, as it names it itself: `net::ERR_CERT_AUTHORITY_INVALID`. No site writes that
+ * page. Any other document, should the tab show one by the time this runs, gives nothing.
+ */
+const ERROR_CODE = `location.href.startsWith("${ERROR_PAGE}") ? String(globalThis.loadTimeDataRaw?.errorCode ?? "") : ""`;
 
 /**
  * agent-browser reports a page's requests and leaves its WebSockets out. This
@@ -128,9 +154,13 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
   // temporary directory alone takes half of them. The home is this server's own, so a short fixed name is unique.
   const home = await mkdtemp(join(tmpdir(), "nv-"));
   const socketsScript = join(home, "sockets.js");
-  await writeFile(socketsScript, NOTE_SOCKETS);
-  const certificates = join(homedir(), CERTIFICATE_STORE);
-  if (process.platform === "linux" && existsSync(certificates)) await symlink(certificates, join(home, CERTIFICATE_STORE));
+  try {
+    await writeFile(socketsScript, NOTE_SOCKETS);
+    await copyCertificateStore(home);
+  } catch (error) {
+    await rm(home, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
   const env = cleanEnvironment(home);
   const session = "navvi";
   // Every command carries the launch settings, so a browser agent-browser has to start again starts behind the gateway too.
@@ -247,12 +277,12 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       // The page sent the tab on (a refresh, a script, a form) and Chromium shows its own error page for the answer.
       // As after a failed load, the document it asked for is the address that matters, and nothing of the error page is the page's.
       const last = lastDocument(requests);
-      const status = typeof last?.status === "number" ? last.status : null;
       const code = /^(?:net::)?ERR_[A-Z0-9_]+$/.exec(text(record((await one(["eval", ERROR_CODE])).data).result))?.[0];
       return {
         url: text(last?.url) || url,
-        status,
-        ...(status === null ? { failure: `the browser showed its own error page${code === undefined ? "" : `: ${code}`}` } : {}),
+        // A status here could be a frame's, and no page of the site is showing: the read has failed whatever it was.
+        status: null,
+        failure: `the browser showed its own error page${code === undefined ? "" : `: ${code}`}`,
         title: "",
         text: "",
         links: [],

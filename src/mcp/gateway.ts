@@ -84,6 +84,8 @@ export const PROBE_TEXT = "navvi probe cookie: ";
 const PROBE_COOKIE = "navvi-probe";
 
 const UPSTREAM_TIMEOUT_MS = 30_000;
+/** How long an open tunnel may stay without a first byte from the browser. */
+export const FIRST_BYTE_TIMEOUT_MS = 30_000;
 /** How long a name may take to resolve. A lookup the system never answers must not hold a read. */
 export const RESOLVE_TIMEOUT_MS = 10_000;
 /** How long the browser must have asked for nothing new before a page's text is taken. */
@@ -101,12 +103,13 @@ type Verdict = { ok: true; address: string } | { ok: false; status: 403 | 502 };
 /** The gateway's time limits; a test shortens them. */
 export interface GatewayTimes {
   resolveTimeoutMs?: number;
+  firstByteMs?: number;
   quietMs?: number;
   quietLimitMs?: number;
 }
 
 export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, times: GatewayTimes = {}): Promise<Gateway> {
-  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS } = times;
+  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS } = times;
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
@@ -228,18 +231,26 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       let established = false;
       upstream.once("connect", () => {
         established = true;
-        upstream.setTimeout(0);
-        // Nothing the browser sends is passed on before its first byte has said which origin it is for.
+        // Nothing the browser sends is passed on before its first byte has said which origin it is for. Until then
+        // no pipe joins the two sides, so the end of one is passed on here, and the wait has a limit.
+        const giveUp = () => {
+          upstream.destroy();
+          client.destroy();
+        };
         const admit = (first: Buffer) => {
+          client.off("end", giveUp);
+          upstream.off("end", giveUp);
           const origin = originOf(`${first[0] === TLS_HANDSHAKE ? "https" : "http"}://${target.hostname}:${port}`);
-          if (origin === null || !origins.has(origin)) {
-            upstream.destroy();
-            return void client.destroy();
-          }
-          upstream.write(first);
+          if (origin === null || !origins.has(origin)) return giveUp();
+          upstream.setTimeout(0);
+          // Put back, so the pipe passes on everything, in order, as fast as the other side takes it.
+          client.unshift(first);
           upstream.pipe(client);
           client.pipe(upstream);
         };
+        upstream.setTimeout(firstByteMs);
+        client.once("end", giveUp);
+        upstream.once("end", giveUp);
         client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head.length > 0) admit(head);
         else client.once("data", (first: Buffer) => {

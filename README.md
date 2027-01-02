@@ -264,7 +264,8 @@ A granted name that resolves to a private address is refused too, unless
 to a host and a port, and the first byte sent through it says whether it is TLS:
 a grant for `http` does not open `https` on the same host and port, nor the
 reverse. In that one case the proxy has already connected to the port, which the
-other grant allows, and it closes the connection without passing anything on.
+other grant allows, and it closes the connection without passing anything on. A
+tunnel through which nothing comes for 30 seconds is closed.
 
 **Certificates.** An https page is read only when the browser accepts its
 certificate. Otherwise the result is `blocked`, and `reason` carries the
@@ -277,7 +278,7 @@ own authority, the browser has to find that authority where it looks:
 | | Chromium | Camoufox |
 |---|---|---|
 | macOS | The system keychain | The system keychain |
-| Linux | The certificate database in your home, `~/.pki/nssdb`, the one a Chromium you start yourself uses (`certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n <name> -i <file>`) | Its own folder only: a [Firefox policy](https://mozilla.github.io/policy-templates/#certificates--install) with `Certificates.Install` in `distribution/policies.json` under the folder `npx camoufox-js@0.12.0 path` prints. A new download of Camoufox may remove it |
+| Linux | The certificate database in your home, `~/.pki/nssdb`, the one a Chromium you start yourself uses. Its certificates, not its private keys, are copied when the browser starts (`certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n <name> -i <file>`) | Its own folder only: a [Firefox policy](https://mozilla.github.io/policy-templates/#certificates--install) with `Certificates.Install` in `distribution/policies.json` under the folder `npx camoufox-js@0.12.0 path` prints. A new download of Camoufox may remove it |
 
 On Linux neither browser reads the system's list in `/etc/ssl/certs`, and
 Camoufox does not read `~/.pki/nssdb` or a policy in `/etc/firefox`.
