@@ -204,6 +204,9 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       const child = spawn(process.execPath, [cli, ...settings, ...command], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "";
       let stderr = "";
+      // Output comes in pieces that can end inside a character: decode it as one text.
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
       child.stdout.on("data", (chunk) => (stdout += chunk));
       child.stderr.on("data", (chunk) => (stderr += chunk));
       const timer = setTimeout(() => child.kill("SIGKILL"), COMMAND_TIMEOUT_MS);

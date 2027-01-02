@@ -115,6 +115,19 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
         return send(500, html("Broken", "<h1>It broke</h1>"));
       case "/based":
         return send(200, html("Based", '<h1>Based</h1><a href="page">Relative to the base</a>').replace("<head>", '<head><base href="/deep/">'));
+      case "/manual":
+        // 48,000 characters: the one sentence worth reading starts at 45,000.
+        return send(200, html("Manual", `<p>${"tide ".repeat(9_000)}The spare key hangs behind the chart. ${"tide ".repeat(600).slice(0, 2_962).trim()}</p><a href="/tides">Tide table</a>`));
+      case "/tide-in-japanese":
+        // 300,000 characters of three bytes each: far more than a pipe passes on at once.
+        return send(200, html("潮", `<p>${"潮の満ち引き".repeat(50_000)}</p>`), { "content-type": "text/html; charset=utf-8" });
+      case "/long-addresses":
+        // Ten addresses of 900,000 characters: together more than an answer may hold.
+        return send(200, html("Long addresses", `<p>The text is short.</p><script>for (let i = 0; i < 10; i += 1) { const a = document.createElement("a"); a.textContent = "Link " + i; a.href = "/tides?" + "x".repeat(900_000); document.body.append(a, " "); }</script>`));
+      case "/sign-at-the-limit":
+        return send(200, html("Sign", `<p>${"x".repeat(399_999)}\u{1F6A2}y</p>`));
+      case "/endless":
+        return send(200, html("Endless", `<p>${"x".repeat(450_000)}</p>`));
       case "/long":
         return send(200, html("Long", `<p>${"tides".repeat(4_050)}</p>`));
       case "/sub-ws":
