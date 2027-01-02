@@ -255,8 +255,8 @@ nothing is read:
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each
 page's text, its links and the fields of `page` that come from the document with one
-script of its own, the same for every page. The value of `robotsHeader` comes from the
-page's response, as the browser reported it, not from that script. In
+script of its own, the same for every page. The `X-Robots-Tag` header is read from
+the document's response, as the browser reported it. In
 the Chromium it starts, another reads the error code from Chromium's own error
 page, which no site writes. In Chromium a fixed script also notes the origin of
 each WebSocket a page or a frame opens, because agent-browser does not list those among a page's requests.
