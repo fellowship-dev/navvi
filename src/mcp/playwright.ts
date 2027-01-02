@@ -5,7 +5,7 @@ import type { BrowserName } from "../input/schema.js";
 import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
-import { parsePageContent, READ_PAGE, withoutFragment, type PageContent } from "./page.js";
+import { parsePageContent, READ_PAGE, withoutFragment, withRobotsHeader, type PageContent } from "./page.js";
 
 /**
  * Camoufox, driven by the Playwright this package already pins. agent-browser
@@ -26,8 +26,8 @@ const CAPTURE_TIMEOUT_MS = 5_000;
 const CAPTURE_ATTEMPTS = 2;
 
 export interface Opened {
-  /** What the document answered with; null when the browser gave no response. */
-  response: { url: string; status: number } | null;
+  /** What the document answered with, and its robots header if it had one; null when the browser gave no response. */
+  response: { url: string; status: number; robots?: string | undefined } | null;
   /** Why the page did not load; undefined when it did. */
   failure?: string;
 }
@@ -88,6 +88,8 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     },
   });
 }
+
+const answerOf = (response: Response | null): Opened["response"] => (response === null ? null : { url: response.url(), status: response.status(), robots: response.headers()["x-robots-tag"] });
 
 /** How long a Chromium tab may take to show what the read before left it going to. */
 const TAB_SETTLE_TIMEOUT_MS = 5_000;
@@ -239,7 +241,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       const loading = page.goto(url, { waitUntil: "load", timeout: NAVIGATION_TIMEOUT_MS });
       loading.catch(() => undefined);
       const response = await Promise.race([loading, left]);
-      return response === null ? null : { url: response.url(), status: response.status() };
+      return answerOf(response);
     });
     const failed = (failure: string): PageCapture => ({ url: lastDocument ?? url, status: null, failure, title: "", text: "", links: [], requests: [...requests] });
     if (opened.failure !== undefined) return failed(opened.failure);
@@ -285,8 +287,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
         }
         // After redirects the document is the answer to the last request of the navigation, not to the first.
         const last = sentOnLast;
-        const answer = last === undefined ? null : await within(last.response(), CAPTURE_TIMEOUT_MS);
-        sentOnAnswer = answer === null ? null : { url: answer.url(), status: answer.status() };
+        sentOnAnswer = answerOf(last === undefined ? null : await within(last.response(), CAPTURE_TIMEOUT_MS));
         // The page that loaded may send the tab on again while the browser goes quiet: then this is done once more, within the same limit.
         await options.quiet();
       }
@@ -327,6 +328,8 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       textCut: content.textCut,
       links: content.links,
       linksCut: content.linksCut,
+      // The header is that response's too, so it is known when the status is.
+      ...withRobotsHeader(content.page, answered ? response.robots : null),
       requests: [...requests],
     };
   }

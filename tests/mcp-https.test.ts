@@ -128,7 +128,10 @@ describe.each(browsers)(`navvi mcp and https (%s, ${process.platform})`, (browse
   }
 
   function expectRefused(results: Record<string, NavigateResult>, target: string): void {
-    for (const way of ["address", "link", "redirect"]) expect(results[way], way).toMatchObject({ outcome: "denied", reason: expect.stringContaining(target) });
+    for (const way of ["address", "link", "redirect"]) {
+      expect(results[way], way).toMatchObject({ outcome: "denied", reason: expect.stringContaining(target) });
+      expect(results[way]!.page, way).toBeUndefined();
+    }
     for (const way of ["picture", "fetch", "socket"]) expect(results[way], way).toMatchObject({ outcome: "partial", refused: [target] });
   }
 
@@ -161,7 +164,8 @@ describe.each(browsers)(`navvi mcp and https (%s, ${process.platform})`, (browse
     const page = await navvi.read(`${home.https}/`);
     expect(page).toMatchObject({ outcome: "complete", source: `${home.https}/`, status: 200, title: "Lock keeper", browser });
     expect(page.text).toContain("The lock opens at nine.");
-    expect(await navvi.follow(page.links![0]!.ref)).toMatchObject({ outcome: "complete", source: `${home.https}/gate`, title: "Gate" });
+    expect(page.page).toMatchObject({ headings: [{ level: 1, text: "Lock keeper" }] });
+    expect(await navvi.follow(page.links![0]!.ref)).toMatchObject({ outcome: "complete", source: `${home.https}/gate`, title: "Gate", page: { headings: [{ level: 1, text: "Gate" }] } });
   });
 
   it.each(["address", "redirect", "refresh", "leave"])("blocks a page whose certificate the machine does not trust, and says so (%s)", async (way) => {
@@ -169,6 +173,7 @@ describe.each(browsers)(`navvi mcp and https (%s, ${process.platform})`, (browse
     expect(result.outcome, JSON.stringify(result)).toBe("blocked");
     expect(result.reason).toMatch(UNTRUSTED);
     expect(result.text).toBeUndefined();
+    expect(result.page).toBeUndefined();
     expect(stranger.counts.httpsRequests).toBe(0);
   });
 
@@ -177,6 +182,7 @@ describe.each(browsers)(`navvi mcp and https (%s, ${process.platform})`, (browse
     expect(result.outcome, JSON.stringify(result)).toBe("blocked");
     expect(result.reason).toMatch(WRONG_NAME);
     expect(result.text).toBeUndefined();
+    expect(result.page).toBeUndefined();
     expect(misnamed.counts.httpsRequests).toBe(0);
   });
 

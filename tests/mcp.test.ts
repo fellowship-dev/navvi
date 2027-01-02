@@ -8,12 +8,13 @@ import type { Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
+import { robotsHeaderIn } from "../src/mcp/agent-browser.js";
 import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_MS, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
-import { parsePageContent } from "../src/mcp/page.js";
+import { parsePageContent, withRobotsHeader } from "../src/mcp/page.js";
 import { drivePage, INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
-import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, REPO, startRemoteChromium, TEST_REMOTE, type RemoteChromium, type Site } from "./mcp-helpers.js";
+import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, pagesAboutThemselves, REPO, startRemoteChromium, TEST_REMOTE, type RemoteChromium, type Site } from "./mcp-helpers.js";
 
 /**
  * The MCP server, from the outside: a real MCP client starts `navvi mcp` over
@@ -29,6 +30,8 @@ import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, R
 
 let outsider: Site;
 let site: Site;
+/** A second granted origin, named in the tags of pages that say something about themselves. It counts what reaches it. */
+let neighbour: Site;
 /** Answers held until the service worker of `/worker` has made both its requests. */
 const afterWorker: Array<() => void> = [];
 
@@ -432,7 +435,7 @@ function fakeDriver(captures: Record<string, Partial<PageCapture> | Error>): { d
 
 describe("the navigator's outcomes", () => {
   it("has the limits the README states", () => {
-    expect(LIMITS).toEqual({ textChars: 20_000, links: 200, linkTextChars: 200 });
+    expect(LIMITS).toEqual({ textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000, pageChars: 20_000 });
   });
 
   const grant = parseGrant(["https://a.example"]);
@@ -543,7 +546,7 @@ describe("the navigator's outcomes", () => {
 describe("what the page script says", () => {
   it("is read as data, whatever shape it has", () => {
     const empty = { url: "", title: "", text: "", textCut: false, links: [], linksCut: false };
-    for (const answer of [undefined, null, 7, "not json", "[1,2]", '"text"', { text: 7, links: "x", textCut: "yes" }]) expect(parsePageContent(answer), String(answer)).toEqual(empty);
+    for (const answer of [undefined, null, 7, { text: "not sent as a string", page: { words: 1 } }, "not json", "[1,2]", '"text"', { text: 7, links: "x", textCut: "yes" }]) expect(parsePageContent(answer), String(answer)).toEqual(empty);
     expect(parsePageContent(JSON.stringify({ url: "https://a.example/", title: "T", text: "words", textCut: true, linksCut: true, links: [{ text: "in", url: "https://a.example/in", cut: true }, { text: 1, url: "x" }, null, { text: "no cut said", url: "https://a.example/b" }] }))).toEqual({
       url: "https://a.example/",
       title: "T",
@@ -552,6 +555,80 @@ describe("what the page script says", () => {
       linksCut: true,
       links: [{ text: "in", url: "https://a.example/in", cut: true }, { text: "no cut said", url: "https://a.example/b", cut: false }],
     });
+  });
+});
+
+describe("what a page says about itself, as data", () => {
+  const facts = (page: unknown) => parsePageContent(JSON.stringify({ text: "words", page })).page;
+
+  it("is checked field by field: what is not right is left out, and the rest stays", () => {
+    for (const page of [undefined, null, 7, "text", []]) expect(facts(page), String(page)).toBeUndefined();
+    expect(facts({})).toEqual({});
+    expect(facts({ language: 7, canonical: "x", robotsTag: [1, {}, " "], alternates: {}, headings: [null, { level: 4, text: "x" }, { level: "1", text: "x" }, { level: 1, text: "" }], words: 1.5, robotsHeader: "forged", cut: ["forged"] })).toEqual({});
+    expect(facts({ language: "en", canonical: ["http://a.test/", 7], robotsTag: ["noindex"], alternates: [{ language: "es", url: "http://a.test/es", more: 1 }, { language: "fr" }], headings: [{ level: 1, text: "One", more: 1 }], words: 0 })).toEqual({
+      language: "en", canonical: ["http://a.test/"], robotsTag: ["noindex"], alternates: [{ language: "es", url: "http://a.test/es" }], headings: [{ level: 1, text: "One" }], words: 0,
+    });
+  });
+
+  it("is capped, and says each cut once", () => {
+    const cut = facts({ canonical: Array(101).fill("c".repeat(2_001)), headings: Array(101).fill({ level: 2, text: "h".repeat(201) }) })!;
+    expect(cut.canonical).toEqual(Array(100).fill("c".repeat(2_000)));
+    expect(cut.headings).toEqual(Array(100).fill({ level: 2, text: "h".repeat(200) }));
+    expect(cut.cut).toEqual(["the canonical addresses were cut at 100", "a canonical address was cut at 2000 characters", "the headings were cut at 100", "a heading's text was cut at 200 characters"]);
+    expect(facts({ canonical: Array(100).fill("c".repeat(2_000)), headings: Array(100).fill({ level: 2, text: "h".repeat(200) }) })!.cut).toBeUndefined();
+  });
+
+  it("is held to 20,000 characters as a whole, filled in order, and says what was left out", () => {
+    const report = (page: unknown, header?: string | null) => withRobotsHeader(facts(page), header).page!;
+    // Headings come before alternates.
+    const headings = Array.from({ length: 100 }, (_, i) => ({ level: 2, text: `${i} ${"h".repeat(100)}` }));
+    const alternates = Array.from({ length: 100 }, (_, i) => ({ language: "es", url: `http://a.test/${i}/${"u".repeat(100)}` }));
+    const some = report({ language: "en", canonical: ["http://a.test/"], robotsTag: ["noindex"], headings, alternates, words: 7 }, "none");
+    expect(some).toMatchObject({ language: "en", canonical: ["http://a.test/"], robotsTag: ["noindex"], robotsHeader: "none", headings, words: 7 });
+    const kept = some.alternates!.length;
+    expect(kept).toBeGreaterThan(10);
+    expect(some.alternates).toEqual(alternates.slice(0, kept));
+    expect(some.cut).toEqual([`the alternates after the first ${kept}: left out, because page is held to 20000 characters`]);
+    expect(JSON.stringify(some).length).toBeLessThanOrEqual(20_000);
+    // Everything at its largest, in characters that JSON writes as six.
+    const long = "\u0001".repeat(3_000);
+    const most = report({ language: long, canonical: Array(40).fill(long), robotsTag: Array(40).fill(long), headings: Array(40).fill({ level: 1, text: long }), alternates: Array(40).fill({ language: long, url: long }), words: Number.MAX_SAFE_INTEGER }, long);
+    expect(JSON.stringify(most).length).toBeLessThanOrEqual(20_000);
+    // The header comes first, so nothing else can take its place.
+    expect(most).toMatchObject({ robotsHeader: long.slice(0, 2_000), words: Number.MAX_SAFE_INTEGER });
+    expect(most.cut).toContain("the language: left out, because page is held to 20000 characters");
+    const full = report({ canonical: Array(40).fill("c".repeat(2_000)) }, null);
+    expect(full.robotsHeader).toBe("unknown");
+    expect(full.canonical).toHaveLength(9);
+    expect(full.cut).toEqual(["the canonical addresses after the first 9: left out, because page is held to 20000 characters"]);
+    // What fits is whole.
+    expect(report({ headings }).cut).toBeUndefined();
+  });
+
+  it("is not read from an answer far over what the limits allow", () => {
+    expect(parsePageContent(JSON.stringify({ text: "x".repeat(4_000_000) })).text).toHaveLength(4_000_000);
+    expect(parsePageContent(JSON.stringify({ text: "x".repeat(5_000_000), page: { words: 1 } }))).toEqual({ url: "", title: "", text: "", textCut: false, links: [], linksCut: false });
+  });
+
+  it("tells a robots header that was not there from one the browser did not report", () => {
+    expect(withRobotsHeader({ words: 1 }, undefined)).toEqual({ page: { words: 1 } });
+    expect(withRobotsHeader({ words: 1 }, null)).toEqual({ page: { words: 1, robotsHeader: "unknown" } });
+    expect(withRobotsHeader({ words: 1 }, "noindex\nbot: none")).toEqual({ page: { words: 1, robotsHeader: "noindex, bot: none" } });
+    expect(withRobotsHeader({ cut: ["before"] }, "x".repeat(2_001))).toEqual({ page: { robotsHeader: "x".repeat(2_000), cut: ["before", "the robots header was cut at 2000 characters"] } });
+    expect(withRobotsHeader(undefined, "noindex")).toEqual({});
+    expect(robotsHeaderIn({ "X-Robots-Tag": "noindex" })).toBe("noindex");
+    expect(robotsHeaderIn({ "content-type": "text/html" })).toBeUndefined();
+    expect(robotsHeaderIn(undefined)).toBeNull();
+    // agent-browser keeps 16 KB of headers. It clips the value that does not fit and drops what comes after it,
+    // without a word, so a missing one may have been there.
+    expect(robotsHeaderIn({ "x-large": "x".repeat(16_329) })).toBeNull();
+    expect(robotsHeaderIn({ "x-large": "x".repeat(16_329), "x-robots-tag": "noind" })).toBeNull();
+    // It clips a name at 256 bytes, and two names clipped to the same one leave a single header in a small map.
+    expect(robotsHeaderIn({ "content-type": "text/html", ["x".repeat(256)]: "1" })).toBeNull();
+    expect(robotsHeaderIn({ "content-type": "text/html", ["x".repeat(255)]: "1" })).toBeUndefined();
+    // A name clipped to the room that is left has no value, and can take the place of a header of that name.
+    expect(robotsHeaderIn({ "content-type": "text/html", "x-r": "" })).toBeNull();
+    expect(robotsHeaderIn({ "x-robots-tag": "" })).toBeNull();
   });
 });
 
@@ -611,6 +688,7 @@ interface ScriptedRequest {
 interface ScriptedResponse {
   url(): string;
   status(): number;
+  headers(): Record<string, string>;
   request(): ScriptedRequest;
 }
 interface Question {
@@ -637,7 +715,7 @@ function scriptedTab() {
   let opening: (response: ScriptedResponse) => void = () => undefined;
   let wanted: () => void = () => undefined;
   const make = (url: string, navigation: boolean): ScriptedRequest => {
-    const response: ScriptedResponse = { url: () => url, status: () => 200, request: () => request };
+    const response: ScriptedResponse = { url: () => url, status: () => 200, headers: () => ({}), request: () => request };
     const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, frame: () => frame, redirectedFrom: () => null, failure: () => null, response: async () => response };
     return request;
   };
@@ -887,17 +965,18 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
 
   beforeAll(async () => {
     outsider = await listen((_req, res) => res.end("outside"));
-    site = await listen(pages);
+    neighbour = await listen((_req, res) => res.writeHead(200, { "content-type": "image/gif" }).end());
+    site = await listen(pagesAboutThemselves(() => neighbour, pages));
     dead = await deadOrigin();
     if (attached) {
       remote = await startRemoteChromium();
-      const server = await connectTestRemote({ endpoint: remote.endpoint, origins: [site.origin, dead], provider });
+      const server = await connectTestRemote({ endpoint: remote.endpoint, origins: [site.origin, dead, neighbour.origin], provider });
       client = server.client;
       return;
     }
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--provider", provider, "--allow-origin", site.origin, "--allow-origin", dead, "--allow-private-host", "127.0.0.1"],
+      args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--provider", provider, "--allow-origin", site.origin, "--allow-origin", dead, "--allow-origin", neighbour.origin, "--allow-private-host", "127.0.0.1"],
       cwd: REPO,
       // Settings that would send loopback requests around a proxy; the server must not let them reach the browser.
       env: { ...(process.env as Record<string, string>), NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost", AGENT_BROWSER_PROXY_BYPASS: "127.0.0.1,localhost" },
@@ -912,6 +991,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     await client?.close();
     await remote?.stop();
     await site?.close();
+    await neighbour?.close();
     await outsider?.close();
   });
 
@@ -954,7 +1034,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
 
   it("is refused an origin that was not granted: by address, by link and by redirect", async () => {
     const direct = await read(`${outsider.origin}/elsewhere`);
-    expect(direct).toMatchObject({ outcome: "denied", source: `${outsider.origin}/elsewhere`, granted: [site.origin, dead] });
+    expect(direct).toMatchObject({ outcome: "denied", source: `${outsider.origin}/elsewhere`, granted: [site.origin, dead, neighbour.origin] });
     expect(direct.text).toBeUndefined();
 
     const page = await read(`${site.origin}/`);
@@ -1111,7 +1191,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     for (const path of ["/sub-fetch", "/sub-fetch-late"]) {
       for (let round = 1; round <= REPEATS; round++) {
         const page = await read(`${site.origin}${path}`);
-        expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "partial", refused: [outsider.origin], granted: [site.origin, dead] });
+        expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "partial", refused: [outsider.origin], granted: [site.origin, dead, neighbour.origin] });
         expect(page.text, `${path}, read ${round}`).toContain("fetches from another origin");
       }
     }
@@ -1128,7 +1208,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
         const page = await read(`${site.origin}${path}`);
         // A refused address is not waited for. The first read of the group starts the browser, so it is not timed.
         if (path !== "/sub-meta" || round > 1) expect(Date.now() - started, `${path}, read ${round}`).toBeLessThan(5_000);
-        expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "denied", source: `${site.origin}${path}`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin`, granted: [site.origin, dead] });
+        expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "denied", source: `${site.origin}${path}`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin`, granted: [site.origin, dead, neighbour.origin] });
         expect(page.text, `${path}, read ${round}`).toBeUndefined();
       }
     }
@@ -1248,6 +1328,112 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     // The server still answers.
     expect(await read(url)).toMatchObject({ outcome: "complete", title: "Tide table" });
   });
+
+  it("says what a page says about itself, on read and on follow, and requests nothing for it", async () => {
+    const expected = {
+      language: "en-GB",
+      canonical: [`${neighbour.origin}/ferry`],
+      robotsTag: ["noindex, follow"],
+      robotsHeader: "noarchive",
+      alternates: [{ language: "es", url: `${site.origin}/es/ferry` }, { language: "x-default", url: `${neighbour.origin}/ferry` }],
+      // Rendered ones with text, levels 1 to 3, in document order.
+      headings: [{ level: 1, text: "Ferry times" }, { level: 3, text: "Winter" }, { level: 2, text: "Summer" }],
+      // Ferry times Winter Too deep Summer Two boats.
+      words: 8,
+    };
+    const before = site.seen.length;
+    const page = await read(`${site.origin}/about/full`);
+    expect(page, stderr).toMatchObject({ outcome: "complete" });
+    expect(page.page).toEqual(expected);
+    await settle(500);
+    expect(site.seen.slice(before).filter((line) => line !== "GET /favicon.ico")).toEqual(["GET /about/full"]);
+    expect(neighbour.seen).toEqual([]);
+    // The control: that server is reachable and counts, when a page does ask it for something.
+    expect(await read(`${site.origin}/about/picture`)).toMatchObject({ outcome: "complete" });
+    expect(neighbour.seen).toEqual(["GET /picture.png"]);
+
+    const index = await read(`${site.origin}/`);
+    const followed = await navigate({ operation: "follow", ref: index.links![0]!.ref });
+    expect(followed.page).toEqual({ headings: [{ level: 1, text: "Tide table" }], words: 7 });
+  }, 60_000);
+
+  it("leaves out what a page does not state, and shows a duplicate or conflicting tag as it is", async () => {
+    expect((await read(`${site.origin}/about/bare`)).page).toEqual({ words: 3 });
+    expect((await read(`${site.origin}/about/empty-tags`)).page).toEqual({ words: 3 });
+    expect((await read(`${site.origin}/about/twice`)).page).toEqual({
+      canonical: [`${site.origin}/one`, `${site.origin}/two`, `${site.origin}/one`],
+      robotsTag: ["index", "noindex"],
+      robotsHeader: "noindex, otherbot: none",
+      words: 3,
+    });
+    expect((await read(`${site.origin}/about/relative`)).page).toEqual({
+      canonical: [`${site.origin}/deep/page?a=1&b=2`],
+      alternates: [{ language: "es", url: `${site.origin}/es/page` }],
+      words: 2,
+    });
+  }, 60_000);
+
+  it("gives an address as the browser resolves it, spaces included", async () => {
+    expect((await read(`${site.origin}/about/spaces`)).page).toEqual({ canonical: [`${site.origin}/two%20%20spaces`], words: 1 });
+  }, 60_000);
+
+  it("counts a heading or a body without a box of its own as rendered when its text is", async () => {
+    expect((await read(`${site.origin}/about/boxless-heading`)).page).toEqual({ headings: [{ level: 1, text: "Shown without a box" }], words: 6 });
+    const body = await read(`${site.origin}/about/boxless-body`);
+    expect(body).toMatchObject({ outcome: "complete", page: { headings: [{ level: 1, text: "Boxless body" }], words: 4 } });
+    expect(body.text).toContain("Two words");
+  }, 60_000);
+
+  it("caps the headings beside the list, and counts the words of the whole text", async () => {
+    const many = await read(`${site.origin}/about/many`);
+    expect(many).toMatchObject({ outcome: "complete", page: { words: 202, cut: ["the headings were cut at 100"] } });
+    expect(many.page!.headings).toHaveLength(100);
+    expect(many.page!.headings!.at(-1)).toEqual({ level: 2, text: "Part 100" });
+    const hundred = await read(`${site.origin}/about/hundred`);
+    expect(hundred.page!.headings).toHaveLength(100);
+    expect(hundred.page!.cut).toBeUndefined();
+    const long = await read(`${site.origin}/about/long-heading`);
+    expect(long).toMatchObject({ outcome: "complete", page: { headings: [{ level: 1, text: "n".repeat(200) }], cut: ["a heading's text was cut at 200 characters"] } });
+    const text = await read(`${site.origin}/about/long-text`);
+    expect(text).toMatchObject({ outcome: "partial", reason: "the text was cut at 20000 characters", page: { words: 6_000 } });
+    expect(text.page!.cut).toBeUndefined();
+  }, 60_000);
+
+  it("checks each field when a page's own script answers for it", async () => {
+    const redefined = await read(`${site.origin}/about/redefined`);
+    const rubbish = await read(`${site.origin}/about/rubbish`);
+    expect(redefined).toMatchObject({ outcome: "complete", title: "About" });
+    expect(rubbish).toMatchObject({ outcome: "complete", title: "About" });
+    if (browser === "camoufox") {
+      // Camoufox runs the reader's script apart from the page's, so the page's changes are not seen.
+      expect(redefined.page).toEqual({ language: "en", canonical: [`${site.origin}/true`], headings: [{ level: 1, text: "True heading" }], words: 3 });
+      expect(rubbish.page).toEqual({ headings: [{ level: 1, text: "True heading" }], words: 3 });
+      return;
+    }
+    // In Chromium the page can lie about itself, in values of the right type and inside the limits.
+    expect(redefined.page!.headings).toBeUndefined();
+    for (const address of redefined.page!.canonical ?? []) expect(typeof address).toBe("string");
+    expect(rubbish.page).toEqual({
+      canonical: ["http://kept.test/", "x".repeat(2_000)],
+      alternates: [{ language: "es", url: "http://kept.test/es" }],
+      headings: Array(rubbish.page!.headings!.length).fill({ level: 2, text: "h".repeat(200) }),
+      cut: [
+        "a canonical address was cut at 2000 characters",
+        "the headings were cut at 100",
+        "a heading's text was cut at 200 characters",
+        `the headings after the first ${rubbish.page!.headings!.length}: left out, because page is held to 20000 characters`,
+      ],
+    });
+    expect(JSON.stringify(rubbish.page).length).toBeLessThanOrEqual(20_000);
+  }, 60_000);
+
+  it("says the robots header is unknown when the page's response is not known", async () => {
+    const page = await read(`${site.origin}/about/sent-on`);
+    expect(page).toMatchObject({ url: `${site.origin}/about/full`, page: { robotsTag: ["noindex, follow"] } });
+    // agent-browser does not say which response is that of a page the tab was sent to; Playwright does.
+    expect(page.page!.robotsHeader).toBe(driver === "playwright" ? "noarchive" : "unknown");
+    expect(page.outcome).toBe(driver === "playwright" ? "complete" : "partial");
+  }, 60_000);
 
   it("closes, and starts a new browser on the next read", async () => {
     // The page remembers a browser by its cookie, so a browser that was not ended would be welcomed back.

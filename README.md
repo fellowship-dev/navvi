@@ -265,10 +265,45 @@ nothing is read:
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each
-page's text and links with one script of its own, the same for every page. In
+page's text, its links and the fields of `page` that come from the document with one
+script of its own, the same for every page. The `X-Robots-Tag` header is read from
+the document's response, as the browser reported it. In
 the Chromium it starts, another reads the error code from Chromium's own error
 page, which no site writes. In Chromium a fixed script also notes the origin of
 each WebSocket a page or a frame opens, because agent-browser does not list those among a page's requests.
+
+**What a page says about itself.** `read` and `follow` also return it, in
+`page`, as the page gives it: nothing is judged, and no address in it is requested.
+
+```json
+"page": {
+  "language": "en",
+  "canonical": ["https://example.com/ferry"],
+  "robotsTag": ["noindex, follow"],
+  "robotsHeader": "noarchive",
+  "alternates": [{ "language": "es", "url": "https://example.com/es/ferry" }],
+  "headings": [{ "level": 1, "text": "Ferry times" }, { "level": 2, "text": "Summer" }],
+  "words": 132
+}
+```
+
+| Field | What it holds | Limit |
+|---|---|---|
+| `language` | The `lang` of the `<html>` tag. | 2,000 characters |
+| `canonical` | The address of every `<link rel="canonical">`, resolved against the page. | 100, each 2,000 characters |
+| `robotsTag` | The content of every `<meta name="robots">`. A tag for one crawler, such as `googlebot`, is not read. | 100, each 2,000 characters |
+| `robotsHeader` | The `X-Robots-Tag` header of the page's response. `unknown` when the browser did not say which response the page came from, and with agent-browser also when it may have left headers out: that response has about 16 KB of them or more, a header name of 256 bytes or more, or, with no robots header in sight, a header without a value. | 2,000 characters |
+| `alternates` | The language and address of every `<link rel="alternate" hreflang>`. | 100, each value 2,000 characters |
+| `headings` | Level and text of each `h1`, `h2` and `h3` that is rendered and has text. | 100, each 200 characters |
+| `words` | The words of the whole visible text, menus and footers included, separated by white space, counted before the text is cut. | |
+
+A field the page does not state, or leaves empty, is absent. A tag the page has
+twice is there twice. `page` as a whole is held to 20,000 characters of
+compact JSON, filled in this order: robots header, language, canonical
+addresses, robots tag, headings, alternates; the word count does not count
+against that room. When something was over a
+limit, `cut` in `page` says what, also when a whole field was left out. That does not change the outcome, which is about the page's text and links.
+When `page` itself is missing from a page that was read, it could not be read.
 
 **The provider.** `--provider` says where the browser runs, and it is
 required: there is no default provider and no fallback to another one. Two are
@@ -359,7 +394,7 @@ tab may still show the page that sent it, and the result is about that page.
 
 | `outcome` | Meaning |
 |---|---|
-| `complete` | The page loaded with a status below 400, has visible text, nothing was cut, and no request the page or its frames made while it was read was refused. `close` also answers `complete`. |
+| `complete` | The page loaded with a status below 400, has visible text, neither its text nor its links were cut, and no request the page or its frames made while it was read was refused. `close` also answers `complete`. |
 | `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve within ten seconds, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
 | `denied` | The address, the link or a redirect is outside the grant, or the page sent the tab there itself with a refresh, a script or a form. `reason` names the origin. Nothing was sent there. `granted` lists what is allowed. A `ref` that is not a link of the page last read is `denied` too. |
 | `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. When the browser failed, the server ends the session and the result carries its `receipt`. |
@@ -382,7 +417,8 @@ that half second is refused like any other and may be missing from the result. T
 browser settings, not by the proxy: the server starts its browsers with them,
 and no test sends WebRTC traffic. The browser's own DNS lookups are not filtered. Another program on the
 same machine can use the proxy port while the server runs, and reaches only the
-granted origins through it. Page text is untrusted: the tool returns it as data,
+granted origins through it. Everything a page says is untrusted, `page` included: a page can
+alter what it reports about itself. The tool returns it as data,
 and what your agent does with it is your agent's policy.
 
 ## Choosers
