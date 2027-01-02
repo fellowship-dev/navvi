@@ -22,7 +22,7 @@ import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, R
  * The browser is the one `NAVVI_BROWSER` names (Camoufox when it is unset), so
  * the same file proves both drivers. With `NAVVI_TEST_PROVIDER=test-remote` the
  * client tests run once more against a Chromium this file starts by itself and
- * the server only attaches to: the same pages, the same grant, the same outcomes.
+ * the server only attaches to: the same pages and the same grant, with the outcomes the Playwright driver gives.
  */
 
 let outsider: Site;

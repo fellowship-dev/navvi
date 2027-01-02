@@ -177,9 +177,17 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
   /** The tab or its browser is no longer there: a crash, a kill, or a provider that ended the session. */
   const lost = (): boolean => page.isClosed() || page.context().browser()?.isConnected() === false;
 
+  /**
+   * A page that did not load is a result. A browser that is gone is not: the session is over, and the caller ends
+   * it. Asked after every read that failed, whichever step of it failed.
+   */
   async function read(url: string): Promise<PageCapture> {
-    // A page that did not load is a result. A browser that is gone is not: the session is over, and the caller ends it.
-    if (lost()) throw new DriverError("the browser is no longer there", "unknown");
+    const capture = await readPage(url);
+    if (capture.failure !== undefined && lost()) throw new DriverError(`the browser was lost during the read: ${capture.failure}`, "unknown");
+    return capture;
+  }
+
+  async function readPage(url: string): Promise<PageCapture> {
     await tabSettled();
     // Cleared once for the read, not for each attempt: what an interrupted attempt asked for stays in the result.
     requests.length = 0;
@@ -196,10 +204,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       return response === null ? null : { url: response.url(), status: response.status() };
     });
     const failed = (failure: string): PageCapture => ({ url: lastDocument ?? url, status: null, failure, title: "", text: "", links: [], requests: [...requests] });
-    if (opened.failure !== undefined) {
-      if (lost()) throw new DriverError(`the browser was lost during the read: ${opened.failure}`, "unknown");
-      return failed(opened.failure);
-    }
+    if (opened.failure !== undefined) return failed(opened.failure);
     let content: PageContent | undefined;
     let failure = "";
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */

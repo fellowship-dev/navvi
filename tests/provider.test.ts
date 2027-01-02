@@ -317,7 +317,7 @@ describe("a provider that cannot be reached or cannot be held", () => {
       // The browser is gone: this is not a page that did not load, it is a session that is over.
       const lost = await navigate({ operation: "read", url: `${site.origin}/` });
       expect(lost).toMatchObject({ outcome: "blocked" });
-      expect(lost.reason).toMatch(/the browser (is no longer there|was lost during the read)/);
+      expect(lost.reason).toContain("the browser was lost during the read");
       expect(lost.receipt).toMatchObject({ provider: TEST_REMOTE, endedBy: "navvi", reason: lost.reason, browser: "unknown" });
       // The next read does not use the dead session: it asks the provider again, and the receipt is another session's.
       const next = await navigate({ operation: "read", url: `${site.origin}/` });
@@ -330,6 +330,34 @@ describe("a provider that cannot be reached or cannot be held", () => {
     } finally {
       await client.close();
       await remote.stop();
+    }
+  }, 120_000);
+
+  it("ends the session with a receipt when the browser goes while a page that loaded is being read", async () => {
+    const remote = await startRemoteChromium();
+    let stopping: Promise<void> | undefined;
+    // The page loads, and only then asks for an address whose answer is the end of the browser.
+    const late = await listen((req, res) => {
+      if (req.url === "/stop") return void (stopping ??= remote.stop());
+      res.setHeader("content-type", "text/html");
+      res.end(html("Late", `<p>Loaded.</p><script>addEventListener("load", () => setTimeout(() => fetch("/stop"), 50));</script>`));
+    });
+    const { client } = await connectTestRemote({ endpoint: remote.endpoint, origins: [late.origin] });
+    try {
+      const navigate = navigateWith(client);
+      const lost = await navigate({ operation: "read", url: `${late.origin}/` });
+      expect(late.seen).toContain("GET /stop");
+      expect(lost).toMatchObject({ outcome: "blocked" });
+      expect(lost.reason).toContain("the browser was lost during the read");
+      expect(lost.receipt).toMatchObject({ provider: TEST_REMOTE, endedBy: "navvi", reason: lost.reason, browser: "unknown" });
+      const next = await navigate({ operation: "read", url: `${late.origin}/` });
+      expect(next.reason).toContain("no browser answered at the DevTools endpoint");
+      expect(next.receipt?.session).not.toBe(lost.receipt?.session);
+    } finally {
+      await client.close();
+      await stopping;
+      await remote.stop();
+      await late.close();
     }
   }, 120_000);
 
