@@ -79,33 +79,6 @@ export const LIMITS = { textChars: 20_000, heldChars: 400_000, links: 200, linkT
 
 const ABOUT_BLANK = "about:blank";
 
-/** The text of the page last read, held for `more`, and what every part of it says. */
-interface HeldText {
-  text: string;
-  /** Where the next part starts. */
-  at: number;
-  page: Pick<NavigateResult, "source" | "url" | "status" | "title" | "browser" | "driver">;
-  /** Why the page was not complete, its length aside. */
-  reasons: string[];
-}
-
-/** Where a cut at `limit` falls, so that it is never inside a character that takes two places. `READ_PAGE` cuts by the same rule. */
-function cutAt(text: string, limit: number): number {
-  if (text.length <= limit) return text.length;
-  return /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit;
-}
-
-/** Takes the next part. */
-function takePart(held: HeldText): { text: string; textLeft?: number; reasons: string[] } {
-  const { text, at } = held;
-  const end = cutAt(text, at + LIMITS.textChars);
-  held.at = end;
-  const left = text.length - end;
-  const part = text.slice(at, end);
-  if (left === 0) return { text: part, reasons: held.reasons };
-  return { text: part, textLeft: left, reasons: [...held.reasons, `${left === 1 ? "1 character of the text is" : `${left} characters of the text are`} left; more gives the next part`] };
-}
-
 export interface NavigatorOptions {
   grant: Grant;
   /** Asks the provider for a browser session. Called on the first read, and again after `close`. */
@@ -156,6 +129,7 @@ export class Navigator {
       const receipt = await this.close({ by: "caller", reason: "the caller asked to close" });
       return { outcome: "complete", source, ...(receipt !== undefined ? { receipt } : {}) };
     }
+    if (request.operation === "more") return this.more(request);
     if (request.operation === "follow") {
       const target = request.ref === undefined ? undefined : this.links.get(request.ref);
       if (target === undefined) {
@@ -163,7 +137,6 @@ export class Navigator {
       }
       return this.read(target);
     }
-    if (request.operation === "more") return this.more(request);
     if (request.url === undefined) return { outcome: "denied", source: this.current, reason: "read needs a url" };
     return this.read(request.url);
   }
@@ -283,4 +256,31 @@ export class Navigator {
       ...by,
     };
   }
+}
+
+/** The text of the page last read, held for `more`, and what every part of it says. */
+interface HeldText {
+  text: string;
+  /** Where the next part starts. */
+  at: number;
+  page: Pick<NavigateResult, "source" | "url" | "status" | "title" | "browser" | "driver">;
+  /** Why the page was not complete, its length aside. */
+  reasons: string[];
+}
+
+/** Where a cut at `limit` falls, so that it is never inside a character that takes two places. `READ_PAGE` cuts by the same rule. */
+function cutAt(text: string, limit: number): number {
+  if (text.length <= limit) return text.length;
+  return /[\uD800-\uDBFF]/.test(text.charAt(limit - 1)) ? limit - 1 : limit;
+}
+
+/** Takes the next part. */
+function takePart(held: HeldText): { text: string; textLeft?: number; reasons: string[] } {
+  const { text, at } = held;
+  const end = cutAt(text, at + LIMITS.textChars);
+  held.at = end;
+  const left = text.length - end;
+  const part = text.slice(at, end);
+  if (left === 0) return { text: part, reasons: held.reasons };
+  return { text: part, textLeft: left, reasons: [...held.reasons, `${left === 1 ? "1 character of the text is" : `${left} characters of the text are`} left; more gives the next part`] };
 }
