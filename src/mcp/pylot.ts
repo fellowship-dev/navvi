@@ -416,7 +416,8 @@ class PylotSession implements HostedSession {
         if (box.expiresAt - this.now() <= 0) throw leaseOver();
         last = message(error);
         if (Date.now() >= deadline) {
-          const turns = await this.cli(["turns", id], Math.max(1_000, Math.min(waits.controlMs, box.expiresAt - this.now()))).catch(() => undefined);
+          // The lease was not over a line above: the look is cut to what is left of it, and ends with a close.
+          const turns = await this.cli(["turns", id], Math.max(1, Math.min(waits.controlMs, box.expiresAt - this.now())), this.stopping.signal).catch(() => undefined);
           let turn: { status?: string; exec?: { exitCode?: number } } | undefined;
           try {
             turn = (JSON.parse(turns?.stdout ?? "[]") as Array<{ id?: string; status?: string; exec?: { exitCode?: number } }>).find((entry) => entry.id === guest);

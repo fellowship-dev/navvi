@@ -261,7 +261,8 @@ be reached, navvi stops it, and the receipt says `endedBy: navvi`.
 A read that is `blocked` because the browser in the box failed carries the
 receipt of that browser's session, with `provider: local-process`: the navvi
 in the box ended its browser and starts another on the next read. The box is
-still running. A receipt with `provider: pylot` is the end of the box.
+still running. A receipt with `provider: pylot` ends the navvi session on
+the box; only `browser: ended` in it confirms that the box stopped.
 
 **The way in.** Pylot carries no stdin into a box, and `exec` ends after 60
 seconds. It does carry HTTP, with `pylot devbox forward`, to the one port a
