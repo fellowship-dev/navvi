@@ -23,7 +23,7 @@ import type { NavigateRequest, NavigateResult } from "./navigator.js";
 /** The browsers a navvi starts itself, as a process beside it: what `local-process` gives, here or on a machine that hosts navvi. */
 export const OWN_BROWSERS: readonly BrowserName[] = ["camoufox", "chromium"];
 
-/** Who ended a session: the tool's caller, navvi itself, or the provider (an expiry). */
+/** Who ended a session: the tool's caller, navvi itself, or the provider (an expiry, or an end it recorded that is not known to be navvi's own). */
 export type EndedBy = "caller" | "navvi" | "provider";
 
 export interface CloseCause {

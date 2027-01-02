@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BrowserName } from "../input/schema.js";
 import type { BrowserFate } from "./driver.js";
@@ -145,7 +145,10 @@ async function look(cli: Cli, id: string, limitMs: number): Promise<{ record?: B
   }
   try {
     const record = JSON.parse(said.stdout) as BoxRecord;
-    return record !== null && typeof record === "object" ? { record } : { why: "its record is not one" };
+    if (record === null || typeof record !== "object") return { why: "its record is not one" };
+    // A time that is not one is a time the record does not give.
+    if (typeof record.stoppedAt !== "string" || Number.isNaN(Date.parse(record.stoppedAt))) delete record.stoppedAt;
+    return { record };
   } catch {
     return { why: "its record could not be read" };
   }
@@ -186,8 +189,25 @@ function findPackageRoot(): string {
 /** The built files the box runs, relative to the package. */
 const GUEST_ENTRY = "dist/src/mcp/pylot-guest.js";
 const CLI_ENTRY = "dist/bin/cli.js";
-/** What the build leaves in a directory the package lists. */
-const BUILT = /\.js(?:\.map)?$/;
+/** The files the build copies as they are, beside the ones it compiles (`scripts/copy-assets.mjs`). */
+const COPIED_ASSETS: readonly string[] = ["dist/src/browser/snapshot.inject.js"];
+
+/**
+ * Whether the build made this file of a directory the package lists: a
+ * compiled file beside the source map that names it, that map beside its
+ * compiled file, or one of the files the build copies. A file somebody left
+ * there has no map that names it.
+ */
+function built(root: string, name: string): boolean {
+  if (COPIED_ASSETS.includes(name)) return true;
+  if (name.endsWith(".js.map")) return existsSync(join(root, name.slice(0, -".map".length)));
+  if (!name.endsWith(".js")) return false;
+  try {
+    return (JSON.parse(readFileSync(join(root, `${name}.map`), "utf8")) as { file?: unknown }).file === basename(name);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Copies what `npm pack` would carry (`files` of package.json, and
@@ -201,7 +221,8 @@ function stagePackage(root: string): string {
   const listed = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { files?: string[] }).files ?? [];
   const stage = mkdtempSync(join(tmpdir(), "navvi-pylot-"));
   // A file the package names is copied as it is. In a directory it names, only what the build makes is expected: compiled files
-  // and their maps. Anything else there may be a local file that was never meant to leave this machine, and nothing is copied past it.
+  // with their maps, and what the build copies. Anything else there may be a local file that was never meant to leave this machine,
+  // and nothing is copied past it.
   const carry = (from: string, to: string, name: string, inside: boolean): void => {
     const kind = lstatSync(from);
     if (kind.isDirectory()) {
@@ -209,7 +230,7 @@ function stagePackage(root: string): string {
       for (const child of readdirSync(from)) carry(join(from, child), join(to, child), `${name}/${child}`, true);
       return;
     }
-    if (!kind.isFile() || (inside && !BUILT.test(name))) {
+    if (!kind.isFile() || (inside && !built(root, name))) {
       throw new ProviderError(`--provider ${PYLOT} copies the built navvi into the box, and ${name} in ${root} is not a file the build makes. Nothing was copied and no box was started; remove it, or build into a clean directory`);
     }
     mkdirSync(dirname(to), { recursive: true });
@@ -342,9 +363,12 @@ class PylotSession implements HostedSession {
     const url = await this.openForward();
     const within = (limitMs: number): AbortSignal => AbortSignal.any([this.stopping.signal, AbortSignal.timeout(limitMs)]);
     const rpc = async (method: string, params: unknown, limitMs: number, notification = false): Promise<unknown> => {
+      // One limit for the whole call: the key, when it is still to be fetched, and the message share it.
+      const until = Date.now() + limitMs;
+      const rest = (): number => Math.max(1, until - Date.now());
       if (secret === undefined) {
         // The guest's public half; with this side's private half it gives the secret both sides prove messages with.
-        const shown = await fetch(`${url}/key`, { signal: within(limitMs) });
+        const shown = await fetch(`${url}/key`, { signal: within(rest()) });
         if (!shown.ok) throw new Error(`the box answered ${shown.status}`);
         const theirs = ((await shown.json()) as { key?: unknown }).key;
         if (typeof theirs !== "string") throw new Error("the box gave no key");
@@ -352,7 +376,7 @@ class PylotSession implements HostedSession {
       }
       const body = JSON.stringify({ jsonrpc: "2.0", method, params, ...(notification ? {} : { id: ++this.calls }) });
       // The secret stays here: what travels is a count and a digest of this message under it.
-      const response = await fetch(`${url}/rpc`, { method: "POST", headers: { authorization: proofOf(secret, ++this.sent, body), "content-type": "application/json" }, body, signal: within(limitMs) });
+      const response = await fetch(`${url}/rpc`, { method: "POST", headers: { authorization: proofOf(secret, ++this.sent, body), "content-type": "application/json" }, body, signal: within(rest()) });
       if (!response.ok) throw new Error(`the box answered ${response.status}`);
       const answer = (await response.json()) as { result?: unknown; error?: { message?: string } };
       if (answer.error !== undefined) throw new Error(`${method} was refused: ${plain(answer.error.message ?? "no reason given")}`);
@@ -385,7 +409,7 @@ class PylotSession implements HostedSession {
         if (box.expiresAt - this.now() <= 0) throw leaseOver();
         last = message(error);
         if (Date.now() >= deadline) {
-          const turns = await this.cli(["turns", id], waits.controlMs).catch(() => undefined);
+          const turns = await this.cli(["turns", id], Math.max(1_000, Math.min(waits.controlMs, box.expiresAt - this.now()))).catch(() => undefined);
           let turn: { status?: string; exec?: { exitCode?: number } } | undefined;
           try {
             turn = (JSON.parse(turns?.stdout ?? "[]") as Array<{ id?: string; status?: string; exec?: { exitCode?: number } }>).find((entry) => entry.id === guest);
@@ -568,7 +592,7 @@ export function pylot(options: PylotOptions): HostedProvider {
           throw new ProviderError(`pylot's list of recipes on ${route} could not be read. ${untried}`);
         }
         const entry = recipes[recipe] as { previewPort?: number; browser?: string; profile?: string } | undefined;
-        if (entry === undefined) throw new ProviderError(`pylot on ${route} has no recipe "${recipe}" (it has ${Object.keys(recipes).join(", ") || "none"}). ${untried}`);
+        if (entry === undefined) throw new ProviderError(`pylot on ${route} has no recipe "${recipe}" (it has ${Object.keys(recipes).map(plain).join(", ") || "none"}). ${untried}`);
         if (!entry.browser) throw new ProviderError(`the recipe "${recipe}" is not a browser recipe, by Pylot's own list. ${untried}`);
         const port = entry.previewPort;
         if (port === undefined || !Number.isInteger(port)) throw new ProviderError(`the recipe "${recipe}" declares no preview port, and that port is the only way into a box. ${untried}`);

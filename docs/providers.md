@@ -219,9 +219,11 @@ navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.co
 **What it needs.** The `pylot` command on `PATH`, set up for the Cloudflare
 route. A built navvi: the provider copies its own package files, the ones
 `npm pack` carries, into the box. In a directory the package lists, only
-what the build makes is copied (`.js` files and their maps); any other file
-there stops the launch before Pylot is asked for anything, so a local file
-left in the build directory does not travel. In the box: Node 22 or newer,
+what the build makes is copied: a compiled file beside the source map that
+names it, and the one file the build copies as it is. Any other file there
+stops the launch before Pylot is asked for anything, so a file somebody left
+in the build directory, a script included, does not travel. A compiled file
+and its map left over from an earlier build are the build's, and do. In the box: Node 22 or newer,
 the npm registry and the browser's download. The provider is not in a published
 release yet, so it is run from a checkout:
 
@@ -247,7 +249,7 @@ answers a later read from it. Reads after the first take about a second.
 | `read`, `follow` | What `local-process` refuses before it asks its browser is refused here, in the same words, before a box is asked: a `read` with no address, an address that is not http or https, one with a user name or a password (which is not repeated or sent), an origin outside the grant, and a `follow` whose ref is not a link of the page last read. These start no box. Everything else is passed to the navvi in the box, which holds the grant for all the browser does and decides the outcome. Its answer is returned as it is but for the links' refs: each box counts its pages from one, so this server names the links with its own count, and a ref from a box that is gone is never a link of the next one. |
 | `expiry` | A lease and no idle end. The lease is fixed when the box starts; it is checked before every call, a call is never sent to a box whose lease is over, and a call that is on its way is given up when the lease ends. |
 | `close` | `status`, `down`, `status`. The receipt is written from Pylot's record: `browser` is `ended` only when the record says `terminated`, `closedAt` is its `stoppedAt`, and `reason` repeats its `endReason`. What the record leaves out the receipt does not supply: a missing reason or time is named as missing, and when the time is missing `closedAt` is the time navvi read the record, which `reason` says. `endedBy` is the caller or navvi only when Pylot confirmed this close's own stop: the record does not say which operator stopped a box, so a box it says an operator stopped, when this stop was not confirmed, is reported as ended by the provider, and `reason` says that the recorded stop is not known to be this one. When Pylot does not confirm the stop, or is still stopping the box, `browser` is `unknown` and the reason gives the time the lease ends and the command that stops the box. A close always answers with a receipt, also when the `pylot` command can no longer be run. |
-| the server stopping | When the client closes the stream or the process is told to stop, the session is closed as above. A box that is still starting is waited for and stopped, and no step of its start runs after that. A close that is already under way is waited for. Nobody reads a tool result by then, so stderr says what a caller would have been told: a session that was not confirmed ended, with its receipt's reason, and a start that failed, with what became of its box. A stop that Pylot did not confirm is also said on stderr when it happens, whether or not a caller is waiting for the receipt: the box, why the stop is not confirmed, when its lease ends and the command that stops it. |
+| the server stopping | When the client closes the stream or the process is told to stop, the session is closed as above. A box that is still starting is waited for and stopped, and no step of its start runs after that. A close that is already under way is waited for. Nobody reads a tool result by then, so stderr says what a caller would have been told: a session that was not confirmed ended, and a start that failed, with what became of its box. A stop that Pylot did not confirm is also said on stderr when it happens, whether or not a caller is waiting for the receipt: the box, why the stop is not confirmed, when its lease ends and the command that stops it. |
 
 **A box that ends by itself.** When the lease runs out, the container exits or
 the way into the box is lost, the read is `blocked` and carries the receipt,

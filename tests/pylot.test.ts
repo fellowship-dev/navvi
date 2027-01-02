@@ -73,8 +73,11 @@ function makeStub(): Stub {
   mkdirSync(join(pkg, "dist/src/mcp"), { recursive: true });
   mkdirSync(join(pkg, "dist/bin"), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "navvi", files: ["dist"] }));
-  writeFileSync(join(pkg, "dist/src/mcp/pylot-guest.js"), "");
-  writeFileSync(join(pkg, "dist/bin/cli.js"), "");
+  // Each with the source map the build writes beside a compiled file.
+  for (const built of ["dist/src/mcp/pylot-guest.js", "dist/bin/cli.js"]) {
+    writeFileSync(join(pkg, built), "");
+    writeFileSync(join(pkg, `${built}.map`), JSON.stringify({ version: 3, file: built.split("/").pop(), sources: [], mappings: "" }));
+  }
   const boxFile = (id: string) => join(dir, "boxes", `${id}.json`);
   const box = (id: string) => JSON.parse(readFileSync(boxFile(id), "utf8")) as StubBox;
   /** Written whole or not at all: the stand-in reads these files while a test runs. */
@@ -297,6 +300,14 @@ describe("a box that cannot be launched", () => {
     expect(result.outcome).toBe("blocked");
     expect(result.reason).toMatch(/dist\/local\.env in .* is not a file the build makes\. Nothing was copied and no box was started/);
     expect(result.reason).not.toContain("made-up-value");
+    expect(stub.calls()).toEqual([]);
+  });
+
+  it("copies no script the build did not make either: one with no source map that names it", async () => {
+    writeFileSync(join(stub.dir, "package/dist/local-config.js"), "export const token = 'made-up-value';");
+    const result = await blocked();
+    expect(result.outcome).toBe("blocked");
+    expect(result.reason).toMatch(/dist\/local-config\.js in .* is not a file the build makes\. Nothing was copied and no box was started/);
     expect(stub.calls()).toEqual([]);
   });
 
@@ -1111,9 +1122,25 @@ describe("the server, when the client leaves in the middle", () => {
     void call("close").catch(() => undefined);
     await until(() => commands(stub).includes("down"));
     await gone(client, stderr, "down", /was not confirmed ended/);
-    // Nobody read the tool result: the receipt's reason is on stderr, with the box and the command that stops it.
-    expect(stderr()).toContain(`navvi mcp: the session ${box!.id} on pylot was not confirmed ended: the caller asked to close; pylot did not confirm that the box stopped (Cloudflare did not confirm shutdown of this devbox)`);
+    // Nobody read the tool result: why the stop is not confirmed is on stderr, with the box and the command that stops it.
+    expect(stderr()).toContain(`navvi mcp: pylot: box ${box!.id} was not confirmed stopped: pylot did not confirm that the box stopped (Cloudflare did not confirm shutdown of this devbox)`);
+    expect(stderr()).toContain(`navvi mcp: the session ${box!.id} on pylot was not confirmed ended`);
     expect(stderr()).toContain(`down ${box!.id}`);
+  });
+
+  it("does not repeat what the install said when the stop of its box is not confirmed as the client leaves", async () => {
+    stub.plan({ holdsInstall: true, installExit: 1, installSays: "npm error network", holdsDown: true, downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    const { client, stderr } = await connectPylot(stub, { origins: ["https://example.com"] });
+    void client.callTool({ name: "navigate", arguments: { operation: "read", url: "https://example.com/" } }, undefined, { timeout: 30_000 }).catch(() => undefined);
+    await until(() => commands(stub).includes("wait"));
+    // The install fails, and the stop that follows is held while the client leaves.
+    stub.release("install");
+    await until(() => commands(stub).includes("down"));
+    await gone(client, stderr, "down", /was not confirmed ended/);
+    const [box] = stub.boxes();
+    expect(stderr()).toContain(`navvi mcp: pylot: box ${box!.id} was not confirmed stopped: pylot did not confirm that the box stopped (Cloudflare did not confirm shutdown of this devbox)`);
+    expect(stderr()).toContain(`navvi mcp: the session ${box!.id} on pylot was not confirmed ended`);
+    expect(stderr()).not.toContain("npm error network");
   });
 
   it("says on stderr what became of a box whose start failed after the caller had left", async () => {

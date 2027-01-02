@@ -13,6 +13,15 @@ import { createMcpServer } from "./server.js";
 export { GrantError, parseGrant } from "./grant.js";
 export { ProviderError } from "./provider.js";
 
+/** A line on stderr. A stream that cannot be written to does not keep the server from stopping what it started. */
+function tell(stderr: { write(text: string): unknown }, line: string): void {
+  try {
+    stderr.write(`navvi mcp: ${line}\n`);
+  } catch {
+    // Nothing to do about a stream that is gone.
+  }
+}
+
 export interface McpOptions {
   allowOrigins: readonly string[];
   allowPrivateHosts: readonly string[];
@@ -56,13 +65,19 @@ export async function runMcp(options: McpOptions): Promise<void> {
     if (account === null) throw new ProviderError(`--provider ${provider.name} runs on an account and there is no default account; write --provider ${provider.name}:<account>`);
     provider.accepts(account);
     if (options.headed) throw new ProviderError(`--provider ${provider.name} runs the browser on another machine, which cannot show it; leave out --headed`);
-    const log = (line: string): void => void options.stderr.write(`navvi mcp: ${line}\n`);
+    const log = (line: string): void => tell(options.stderr, line);
     // The one provider that was named. When it fails the read fails; no other provider and no browser on this machine is tried.
     const relay = new Relay({ grant, start: () => provider.launch({ browser: options.browser, account, allowOrigins: options.allowOrigins, allowPrivateHosts: options.allowPrivateHosts, log }) });
     return serve(options, relay, grant, `${options.browser} beside navvi on ${provider.name}:${account}`, (cause) => {
       // Said before the wait: stopping a box takes seconds, and a box that is still starting is waited for first.
       log("stopping; the session's box is being stopped");
-      return relay.stop(cause);
+      return relay.stop(cause).then((receipt) => {
+        if (receipt === undefined || receipt.browser === "ended") return receipt;
+        // The provider said why, in a line made of what it knows about the box, when the receipt was made: the receipt's reason,
+        // which repeats what ended the session, is not written here again.
+        log(`the session ${receipt.session} on ${receipt.provider} was not confirmed ended; the line of ${receipt.provider} about its box says why and how to stop it`);
+        return undefined;
+      });
     }, async () => undefined);
   }
   const gateway = await startGateway(grant);
@@ -88,16 +103,16 @@ async function serve(options: McpOptions, navigator: Navigator | Relay, grant: G
     options.stdin.once("end", done);
     options.stdin.once("close", done);
   });
-  options.stderr.write(`navvi mcp: ${where}, granted ${grant.origins.join(", ")}\n`);
+  tell(options.stderr, `${where}, granted ${grant.origins.join(", ")}`);
   await server.connect(new StdioServerTransport(options.stdin as NodeJS.ReadStream, options.stdout as NodeJS.WriteStream));
   try {
     await closed;
   } finally {
     try {
       const receipt = await stop({ by: "navvi", reason: "the server stopped" });
-      if (receipt !== undefined && receipt.browser !== "ended") options.stderr.write(`navvi mcp: the session ${receipt.session} on ${receipt.provider} was not confirmed ended: ${receipt.reason}\n`);
+      if (receipt !== undefined && receipt.browser !== "ended") tell(options.stderr, `the session ${receipt.session} on ${receipt.provider} was not confirmed ended: ${receipt.reason}`);
     } catch (error) {
-      options.stderr.write(`navvi mcp: the session was not closed: ${error instanceof Error ? error.message : String(error)}\n`);
+      tell(options.stderr, `the session was not closed: ${error instanceof Error ? error.message : String(error)}`);
     }
     await server.close().catch(() => undefined);
     await cleanup();
