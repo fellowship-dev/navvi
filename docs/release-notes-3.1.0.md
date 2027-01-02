@@ -28,8 +28,8 @@ navvi "Extract the book title, price and availability" <url>
 
 - **A fresh install works again.** On a new machine 3.0.0 can stop at its first
   crawl, because npm installs two versions of Crawlee's core. 3.1.0 installs one.
-  CI now installs the packed package on Linux and macOS and follows the first run
-  above with both browsers.
+  CI now installs the packed package on Linux and macOS and tests a first run with
+  both browsers.
 - **New: `navvi mcp`.** An MCP server that gives your agent one tool, `navigate`,
   to read pages and follow their links. It starts only when you name where the
   browser runs and each site it may open, as an exact address (scheme, host and
