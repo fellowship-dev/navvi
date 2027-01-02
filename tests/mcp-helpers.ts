@@ -25,15 +25,19 @@ export interface Site {
   origin: string;
   /** `METHOD path` of every request that reached this server. */
   seen: string[];
+  /** How many connections it accepted, also those that never sent a whole request. */
+  connections(): number;
   close(): Promise<void>;
 }
 
 export async function listen(handler: http.RequestListener, onUpgrade?: (url: string) => void): Promise<Site> {
   const seen: string[] = [];
+  let connections = 0;
   const server = http.createServer((req, res) => {
     seen.push(`${req.method} ${req.url}`);
     handler(req, res);
   });
+  server.on("connection", () => (connections += 1));
   server.on("upgrade", (req, socket) => {
     seen.push(`UPGRADE ${req.url}`);
     onUpgrade?.(req.url ?? "");
@@ -44,6 +48,7 @@ export async function listen(handler: http.RequestListener, onUpgrade?: (url: st
   return {
     origin: `http://127.0.0.1:${port}`,
     seen,
+    connections: () => connections,
     close: () =>
       new Promise<void>((done) => {
         server.closeAllConnections();
