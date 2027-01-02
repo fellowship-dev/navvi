@@ -1,8 +1,10 @@
+import { EventEmitter } from "node:events";
 import http from "node:http";
 import net from "node:net";
 import { resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
@@ -10,7 +12,7 @@ import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_MS, RESOLVE_TIMEOUT_MS,
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent } from "../src/mcp/page.js";
-import { INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
+import { drivePage, INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
 import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, REPO, startRemoteChromium, TEST_REMOTE, type RemoteChromium, type Site } from "./mcp-helpers.js";
 
 /**
@@ -593,6 +595,108 @@ describe("opening a page in Camoufox", () => {
 
   it("passes on a page that gave no response", async () => {
     expect(await openWithRetry(async () => null)).toEqual({ response: null });
+  });
+});
+
+// ------------------------------------- a request reported before its sender
+
+/**
+ * A tab whose reports the test sends in the order it chooses. It answers `waitForNavigation` as Playwright does:
+ * with the response the next document it shows was made from, once a load has followed that document.
+ */
+interface ScriptedRequest {
+  url(): string;
+  isNavigationRequest(): boolean;
+  frame(): object;
+  redirectedFrom(): null;
+  response(): Promise<ScriptedResponse>;
+}
+interface ScriptedResponse {
+  url(): string;
+  status(): number;
+  request(): ScriptedRequest;
+}
+
+function scriptedTab() {
+  const reports = new EventEmitter();
+  const frame = {};
+  let shows = { url: "about:blank", title: "" };
+  /** The questions that are open, each with the document it got once the tab showed one. */
+  let asked: Array<{ answer: (response: ScriptedResponse) => void; document?: ScriptedRequest }> = [];
+  let opening: (response: ScriptedResponse) => void = () => undefined;
+  let wanted: () => void = () => undefined;
+  const opens = new Promise<void>((done) => (wanted = done));
+  const make = (url: string, navigation: boolean): ScriptedRequest => {
+    const response: ScriptedResponse = { url: () => url, status: () => 200, request: () => request };
+    const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, frame: () => frame, redirectedFrom: () => null, response: async () => response };
+    return request;
+  };
+  const page = {
+    on: (name: string, listener: (...args: unknown[]) => void) => reports.on(name, listener),
+    mainFrame: () => frame,
+    url: () => shows.url,
+    isClosed: () => false,
+    context: () => ({ browser: () => null }),
+    goto: () => new Promise<ScriptedResponse>((done) => ((opening = done), wanted())),
+    waitForNavigation: () => new Promise<ScriptedResponse>((answer) => asked.push({ answer })),
+    evaluate: async () => JSON.stringify({ ...shows, text: `The text of ${shows.title}.`, textCut: false, links: [], linksCut: false }),
+  };
+  return {
+    page: page as unknown as Page,
+    /** Resolves when the driver has asked the tab to open a page. */
+    opens,
+    /** The tab asks for something: a page when `navigation` is true. */
+    asks(url: string, navigation = true) {
+      const request = make(url, navigation);
+      reports.emit("request", request);
+      return request;
+    },
+    /** The tab shows the document that answers `request`. The questions open at this moment have it, not one asked in answer to it. */
+    showsDocument(request: ScriptedRequest, title: string) {
+      shows = { url: request.url(), title };
+      for (const question of asked) question.document ??= request;
+      reports.emit("framenavigated", frame);
+    },
+    /** The document the tab shows has loaded. */
+    async loads() {
+      const answered = asked.filter((question) => question.document !== undefined);
+      asked = asked.filter((question) => question.document === undefined);
+      for (const question of answered) question.answer(await question.document!.response());
+      reports.emit("load");
+    },
+    /** The page the driver asked for has loaded, as far as `goto` is concerned. */
+    async opened(request: ScriptedRequest) {
+      opening(await request.response());
+    },
+  };
+}
+
+describe("a page that sends the tab on, when the browser reports the request first", () => {
+  it("is read when the page the tab was sent to has loaded, not when the page that sent it has", async () => {
+    const tab = scriptedTab();
+    const driver = drivePage(tab.page, { gatewayUrl: "", quiet: async () => undefined, granted: () => true, loopbackCanaryUrl: "", headed: false }, { browser: "camoufox", close: async () => "ended" });
+    let done = false;
+    const reading = driver.read("http://a.test/sender").finally(() => (done = true));
+    await tab.opens;
+    // The order Camoufox gave on a busy machine: the request that takes the tab away, and only then the document
+    // and the load of the page that made it.
+    const sender = tab.asks("http://a.test/sender");
+    const next = tab.asks("http://a.test/next");
+    tab.showsDocument(sender, "Sender");
+    await tab.loads();
+    await tab.opened(sender);
+    // The tab shows the next page, which has not loaded: its last script is still to come.
+    tab.showsDocument(next, "Next");
+    // Ten times the driver's interval between two looks at the tab: a read that took the sender's load for this
+    // page's has answered by now.
+    await settle(500);
+    expect(done, "the read answered before the page the tab was sent to had loaded").toBe(false);
+    tab.asks("http://b.test/from-the-last-script", false);
+    await tab.loads();
+    const capture = await reading;
+    expect(capture).toMatchObject({ url: "http://a.test/next", status: 200, title: "Next", text: "The text of Next." });
+    expect(capture.failure).toBeUndefined();
+    expect(capture.requests).toEqual(["http://a.test/sender", "http://a.test/next", "http://b.test/from-the-last-script"]);
   });
 });
 
