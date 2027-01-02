@@ -243,6 +243,8 @@ describe("a box that cannot be launched", () => {
       expect(said).not.toContain("zq-77");
     }
     expect(plain(`'password' = hunter2 and more`)).toBe("'password' = [the rest of this line was removed]");
+    // The user name and password of an address are not repeated.
+    expect(plain("GET https://alice:hunter2@registry.example/navvi failed")).toBe("GET https://[removed]@registry.example/navvi failed");
     // What only mentions a credential stays: this is Pylot's own message for a wrong operator token.
     expect(plain("The Worker did not accept this operator token, or the origin is wrong")).toBe("The Worker did not accept this operator token, or the origin is wrong");
     // A box's id is not taken out, and a long key with no label is.
@@ -286,6 +288,30 @@ describe("a box that cannot be launched", () => {
     expect(result.outcome).toBe("blocked");
     expect(result.reason).toMatch(/drives the .*no-such-pylot command, and it was not found on this machine\. Nothing else was tried/);
     expect(stub.calls()).toEqual([]);
+  });
+
+  it("copies no file the build did not make, and asks Pylot for nothing", async () => {
+    // A file left in the build directory, as a local configuration with a credential would be.
+    writeFileSync(join(stub.dir, "package/dist/local.env"), "API_TOKEN=made-up-value");
+    const result = await blocked();
+    expect(result.outcome).toBe("blocked");
+    expect(result.reason).toMatch(/dist\/local\.env in .* is not a file the build makes\. Nothing was copied and no box was started/);
+    expect(result.reason).not.toContain("made-up-value");
+    expect(stub.calls()).toEqual([]);
+  });
+
+  it("asks Pylot for nothing when the browser's download command cannot be given", async () => {
+    const result = await blocked({ browserDownload: () => { throw new Error("this release pins no download for that browser"); } });
+    expect(result.outcome).toBe("blocked");
+    expect(result.reason).toContain("this release pins no download for that browser");
+    expect(stub.calls()).toEqual([]);
+  });
+
+  it("does not take a credential report that came with a failure for the report", async () => {
+    stub.plan({ secretsExit: 1 });
+    const result = await blocked();
+    expect(result.reason).toMatch(/pylot did not say which credentials the recipe "browser-box" is given \(.*\), so it is not known to hold none\. No box was started/);
+    expect(commands(stub)).toEqual(["recipes", "recipes"]);
   });
 
   it("says so when navvi is not built, before Pylot is asked for anything", async () => {
@@ -373,6 +399,22 @@ describe("ready", () => {
     const [box] = stub.boxes();
     expect(box).toMatchObject({ state: "terminated", endReason: "operator_stop" });
     expect(result.receipt).toMatchObject({ session: box!.id, endedBy: "navvi", browser: "ended" });
+  });
+
+  it("goes on when the operator's log cannot be written, and still answers a close with its receipt", async () => {
+    const session = await provider(stub).launch(request({ log: () => { throw new Error("EPIPE"); } }));
+    await session.ready();
+    // Pylot will not confirm the stop: the line about it cannot be written either, and the receipt is still returned.
+    stub.plan({ downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    expect(receipt).toMatchObject({ session: session.id, endedBy: "caller", browser: "unknown" });
+  });
+
+  it("does not repeat a credential-like name the box lists as a tool", async () => {
+    stub.plan({ tools: ["navigate", "api_key=k-123"] });
+    const session = await provider(stub).launch(request());
+    await expect(session.ready()).rejects.toThrow("the navvi in the box lists navigate, api_key= [the rest of this line was removed], and this server has navigate alone");
+    await session.close({ by: "navvi", reason: "the test was done" });
   });
 
   it("fails when the navvi in the box lists other tools than this server", async () => {
@@ -659,11 +701,11 @@ describe("close", () => {
 
   it("does not take an operator's stop for its own when Pylot did not accept this stop", async () => {
     const session = await provider(stub).launch(request());
-    // The record says an operator stopped the box, and this close's own stop failed: another operator may have stopped it first.
+    // The record says an operator stopped the box, and this close's own stop was not answered: it may be this stop, or another operator's.
     stub.plan({ downFailsAfterStop: "The connection to the Worker failed (ECONNRESET)" });
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
     const box = stub.box(session.id);
-    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: `the caller asked to close; Pylot recorded operator_stop at ${box.stoppedAt}; Pylot did not accept this close's own stop, so the stop it recorded is not known to be this one`, closedAt: box.stoppedAt, browser: "ended" });
+    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: `the caller asked to close; Pylot recorded operator_stop at ${box.stoppedAt}; Pylot did not confirm this close's own stop, so the stop it recorded is not known to be this one`, closedAt: box.stoppedAt, browser: "ended" });
   });
 
   it("answers with a receipt, not a failure, when Pylot cannot be run any more", async () => {
@@ -1040,7 +1082,9 @@ describe("the server, with a client that gave up on a box whose install then fai
       await until(() => stderr().includes("was not confirmed stopped"));
       const [box] = stub.boxes();
       expect(box!.state).toBe("ready");
-      expect(stderr()).toMatch(new RegExp(`navvi mcp: pylot: box ${box!.id} was not confirmed stopped: .*pylot did not confirm that the box stopped \\(Cloudflare did not confirm shutdown of this devbox\\)\\. Its lease ends at .*Stop it with: .* devbox --provider cloudflare down ${box!.id}`));
+      // The line is made of what navvi knows about the box, not of what the install said.
+      expect(stderr()).not.toContain("npm error network");
+      expect(stderr()).toMatch(new RegExp(`navvi mcp: pylot: box ${box!.id} was not confirmed stopped: pylot did not confirm that the box stopped \\(Cloudflare did not confirm shutdown of this devbox\\)\\. Its lease ends at .*Stop it with: .* devbox --provider cloudflare down ${box!.id}`));
     } finally {
       await client.close();
     }

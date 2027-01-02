@@ -220,6 +220,8 @@ async function main(argv) {
       if (plan.secretsFail) fail(plan.secretsFail);
       const bindings = (plan.bindings ?? BINDINGS)[args[1]] ?? {};
       console.log(JSON.stringify({ recipe: args[1], bindings, ready: Object.values(bindings).every(Boolean) }));
+      // `secretsExit`: the report was printed, and the command failed all the same.
+      if (plan.secretsExit) return process.exit(plan.secretsExit);
       return;
     }
     return console.log(JSON.stringify(plan.recipes ?? RECIPES));
