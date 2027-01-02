@@ -116,6 +116,9 @@ jobs:
       - name: Install the tool that writes Chromium's certificate store
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: Let this runner's root change which certificates it trusts, with no one there to confirm it
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: sudo security authorizationdb write com.apple.trust-settings.admin allow
       - name: MCP server on https pages with Chromium
         if: ${{ !cancelled() }}
         env:

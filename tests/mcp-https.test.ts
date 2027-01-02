@@ -193,6 +193,8 @@ describe(`navvi mcp and https (${browser}, ${process.platform})`, () => {
     } finally {
       await granting.close();
     }
+    // In the log of every run: what the zeros above are measured against.
+    console.info(`granted, ${browser} on ${process.platform}: ${JSON.stringify(added)}`);
     for (const path of ["address", "redirect", "picture", "fetch", "socket"]) {
       // Without trust a browser ends the handshake at the certificate, so a request is counted only with it.
       for (const name of ["outsider", "onlyHttp"]) {

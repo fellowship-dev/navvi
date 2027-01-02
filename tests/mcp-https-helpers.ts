@@ -167,7 +167,7 @@ export async function countingSite(certificate: Certificate): Promise<CountingSi
 /** Makes this machine trust an authority the way its owner would. Resolves with the environment to start navvi in and a way to undo it. */
 export type TrustRoute = (authority: Authority) => Promise<{ env: Record<string, string>; undo: () => Promise<void> }>;
 
-/** Set where the machine is the test's to change, as a CI runner is: the keychain and `/etc` are written to with `sudo`. */
+/** Set where the machine is the test's to change, as a CI runner is: the system keychain is written to with `sudo`, and Camoufox's own folder. */
 const MAY_CHANGE_MACHINE = process.env.NAVVI_TEST_MACHINE_TRUST === "1";
 
 function has(command: string, args: string[]): boolean {
@@ -179,15 +179,22 @@ function has(command: string, args: string[]): boolean {
   }
 }
 
+/**
+ * `security` as root, for 30 seconds at most: where macOS wants a person to confirm a change of trust it waits for
+ * one without end, and a process of root's is not this test's to stop. The alarm ends it from inside.
+ */
+const security = (...args: string[]) => run("sudo", ["-n", "perl", "-e", "alarm 30; exec @ARGV", "security", ...args]);
+
 /** macOS: the system keychain, where a device manager puts a company's authority. Both browsers are asked about the same one. */
 const keychain: TrustRoute = async (authority) => {
   const store = "/Library/Keychains/System.keychain";
-  await run("sudo", ["-n", "security", "add-trusted-cert", "-d", "-r", "trustRoot", "-k", store, authority.file]);
+  await security("add-trusted-cert", "-d", "-r", "trustRoot", "-k", store, authority.file);
   return {
     env: {},
     undo: async () => {
-      await run("sudo", ["-n", "security", "remove-trusted-cert", "-d", authority.file]).catch(() => undefined);
-      await run("sudo", ["-n", "security", "delete-certificate", "-c", authority.name, store]).catch(() => undefined);
+      // The trust first: without the certificate there is nothing left to name it by.
+      await security("remove-trusted-cert", "-d", authority.file);
+      await security("delete-certificate", "-c", authority.name, store);
     },
   };
 };
@@ -205,16 +212,17 @@ const nssDatabase: TrustRoute = async (authority) => {
   };
 };
 
-/** Linux, Camoufox: Firefox's machine-wide policy file. Firefox reads no certificate store of the system there. */
-const firefoxPolicy: TrustRoute = async (authority) => {
-  const folder = "/etc/firefox/policies";
-  const file = `${folder}/policies.json`;
-  if (existsSync(file)) throw new Error(`${file} is already there, and this test does not replace it`);
-  const policy = join(authority.file, "..", "policies.json");
-  await writeFile(policy, JSON.stringify({ policies: { Certificates: { Install: [authority.file] } } }));
-  await run("sudo", ["-n", "mkdir", "-p", folder]);
-  await run("sudo", ["-n", "install", "-m", "644", policy, file]);
-  return { env: {}, undo: async () => void (await run("sudo", ["-n", "rm", "-f", file])) };
+/**
+ * Linux, Camoufox: the policy file in the folder Camoufox was downloaded to. Camoufox reads no certificate store of
+ * a Linux machine, neither Chromium's nor the system's, and no policy in `/etc`; this is the one way to add an authority.
+ */
+const camoufoxPolicy: TrustRoute = async (authority) => {
+  const { camoufoxPath } = await import("camoufox-js/dist/pkgman.js");
+  const folder = join(String(camoufoxPath(false)), "distribution");
+  if (existsSync(folder)) throw new Error(`${folder} is already there, and this test does not replace it`);
+  await mkdir(folder);
+  await writeFile(join(folder, "policies.json"), JSON.stringify({ policies: { Certificates: { Install: [authority.file] } } }));
+  return { env: {}, undo: () => rm(folder, { recursive: true, force: true }) };
 };
 
 /** How this machine can be made to trust the test's authority for this browser; undefined when it cannot, and the tests that need it are skipped. */
@@ -222,7 +230,7 @@ export function trustRoute(browser: BrowserName): TrustRoute | undefined {
   // On CI every route has to be there: a missing tool then fails the run where it is used, and skips nothing.
   if (process.platform === "linux" && browser === "chromium") return MAY_CHANGE_MACHINE || has("certutil", ["-H"]) ? nssDatabase : undefined;
   if (!MAY_CHANGE_MACHINE) return undefined;
-  if (process.platform === "linux") return firefoxPolicy;
+  if (process.platform === "linux") return camoufoxPolicy;
   if (process.platform === "darwin") return keychain;
   return undefined;
 }
