@@ -1,6 +1,9 @@
 import type { PageFacts } from "./driver.js";
 import { LIMITS } from "./navigator.js";
 
+/** An answer longer than this is not parsed. It has room for the text and every field at their limits with each character escaped. Addresses and the title have no limit of their own: when they would go over, the script leaves out the links and `page`, so the text is never lost to them. */
+const ANSWER_CHARS = 8_000_000;
+
 /**
  * The script this server reads a page with. It is fixed: nothing a tool
  * caller writes is part of it, and no tool takes a script. (With Chromium the
@@ -38,6 +41,8 @@ export const READ_PAGE = `(() => {
   const squeeze = (value) => String(value || "").replace(/\\s+/g, " ").trim();
   const body = document.body;
   const text = rendered(body) ? String(body.innerText || "").trim() : "";
+  // A cut never falls inside a character that takes two places.
+  const held = text.length > ${LIMITS.heldChars} && /[\\uD800-\\uDBFF]/.test(text.charAt(${LIMITS.heldChars} - 1)) ? ${LIMITS.heldChars} - 1 : ${LIMITS.heldChars};
   const links = [];
   let linksCut = false;
   for (const anchor of document.querySelectorAll("a[href]")) {
@@ -73,7 +78,9 @@ export const READ_PAGE = `(() => {
       words: (text.match(/\\S+/g) || []).length,
     };
   } catch {}
-  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, ${LIMITS.textChars}), textCut: text.length > ${LIMITS.textChars}, links, linksCut, page });
+  const answer = { url: String(location.href), title: String(document.title), text: text.slice(0, held), textCut: text.length > held, links, linksCut, page };
+  const whole = JSON.stringify(answer);
+  return whole.length <= ${ANSWER_CHARS} ? whole : JSON.stringify({ ...answer, title: answer.title.slice(0, ${LIMITS.tagChars}), links: [], linksCut: true, page: null });
 })()`;
 
 export interface PageContent {
@@ -166,9 +173,6 @@ export function withRobotsHeader(page: PageFacts | undefined, header: string | u
   const alternates = fit(page.alternates, "the alternates");
   return { page: { language, canonical, robotsTag, robotsHeader, headings, alternates, words: page.words, cut: cut.length > 0 ? cut : undefined } };
 }
-
-/** An answer longer than this is not parsed. It is many times what ordinary text at every limit gives; only a page that answers in the script's place, or one with addresses of many thousand characters, goes over. */
-const ANSWER_CHARS = 5_000_000;
 
 /**
  * Reads the script's answer. The script runs where the page's own code runs,

@@ -435,7 +435,7 @@ function fakeDriver(captures: Record<string, Partial<PageCapture> | Error>): { d
 
 describe("the navigator's outcomes", () => {
   it("has the limits the README states", () => {
-    expect(LIMITS).toEqual({ textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000, pageChars: 20_000 });
+    expect(LIMITS).toEqual({ textChars: 20_000, heldChars: 400_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000, pageChars: 20_000 });
   });
 
   const grant = parseGrant(["https://a.example"]);
@@ -478,7 +478,7 @@ describe("the navigator's outcomes", () => {
     expect(await read(navigator, "https://a.example/no-status")).toMatchObject({ outcome: "partial", reason: expect.stringContaining("status") });
     expect(await read(navigator, "https://a.example/borrowed")).toMatchObject({ outcome: "partial", refused: ["https://cdn.example", "https://live.example"] });
     const long = await read(navigator, "https://a.example/long");
-    expect(long).toMatchObject({ outcome: "partial", reason: expect.stringContaining("cut") });
+    expect(long).toMatchObject({ outcome: "partial", reason: "1 character of the text is left; more gives the next part", textLeft: 1 });
     expect(long.text).toHaveLength(LIMITS.textChars);
     const many = await read(navigator, "https://a.example/many");
     expect(many).toMatchObject({ outcome: "partial", reason: expect.stringContaining("links were cut") });
@@ -538,6 +538,80 @@ describe("the navigator's outcomes", () => {
     expect(await navigator.navigate({ operation: "follow" })).toMatchObject({ outcome: "denied" });
     expect(await navigator.navigate({ operation: "read" })).toMatchObject({ outcome: "denied" });
     expect(asked).toEqual(["https://a.example/", "https://a.example/in"]);
+  });
+
+  it("gives the rest of a long text in parts, from what was read and not from a new load", async () => {
+    const text = "a".repeat(20_000) + "b".repeat(20_000) + "c".repeat(5_000);
+    const { navigator, asked } = make({
+      "https://a.example/": { text, links: [{ text: "In", url: "https://a.example/in" }], requests: ["https://a.example/", "https://cdn.example/app.js"] },
+      "https://a.example/in": {},
+    });
+    const more = () => navigator.navigate({ operation: "more" });
+    expect(await more()).toMatchObject({ outcome: "denied", reason: expect.stringContaining("no more text") });
+
+    const first = await read(navigator, "https://a.example/");
+    expect(first).toMatchObject({ outcome: "partial", text: "a".repeat(20_000), textLeft: 25_000, reason: expect.stringContaining("25000 characters of the text are left; more gives the next part") });
+    // An address that is refused before the browser is asked leaves the page, its links and its text as they were.
+    expect(await read(navigator, "https://b.example/")).toMatchObject({ outcome: "denied" });
+    const second = await more();
+    expect(second).toMatchObject({ outcome: "partial", source: "https://a.example/", status: 200, title: "T", text: "b".repeat(20_000), textLeft: 5_000 });
+    expect(second.links).toBeUndefined();
+    const last = await more();
+    expect(last).toMatchObject({ outcome: "partial", text: "c".repeat(5_000), reason: "the page asked for an origin outside the grant, which was refused" });
+    expect(last.textLeft).toBeUndefined();
+    const over = await more();
+    expect(over).toMatchObject({ outcome: "denied", reason: expect.stringContaining("no more text") });
+    expect(over.text).toBeUndefined();
+    expect(asked).toEqual(["https://a.example/"]);
+
+    // The links of the page still work after its text was read to the end, and another page ends the first one's text.
+    await read(navigator, "https://a.example/");
+    expect(await navigator.navigate({ operation: "follow", ref: "p2-l1" })).toMatchObject({ outcome: "complete", source: "https://a.example/in" });
+    expect(await more()).toMatchObject({ outcome: "denied", source: "https://a.example/in" });
+    await read(navigator, "https://a.example/");
+    await navigator.navigate({ operation: "close" });
+    expect(await more()).toMatchObject({ outcome: "denied" });
+  });
+
+  it("ends a text it was given whole as complete, and takes no address with more", async () => {
+    const { navigator } = make({ "https://a.example/": { text: "x".repeat(20_001) } });
+    await read(navigator, "https://a.example/");
+    for (const extra of [{ url: "https://a.example/other" }, { ref: "p1-l1" }]) {
+      const refused = await navigator.navigate({ operation: "more", ...extra });
+      expect(refused).toMatchObject({ outcome: "denied", reason: expect.stringContaining("takes no url and no ref") });
+      expect(refused.text).toBeUndefined();
+    }
+    const last = await navigator.navigate({ operation: "more" });
+    expect(last).toMatchObject({ outcome: "complete", text: "x" });
+    expect(last.reason).toBeUndefined();
+  });
+
+  it("holds a text up to its limit, says so from the first part, and never cuts a character in two", async () => {
+    const { navigator } = make({
+      "https://a.example/": { text: "x".repeat(LIMITS.heldChars + 7) },
+      "https://a.example/sign-at-the-limit": { text: `${"x".repeat(399_999)}\u{1F6A2}y` },
+      "https://a.example/space-at-the-cut": { text: `${"x".repeat(20_000)} `, textCut: true },
+      "https://a.example/sign": { text: `${"x".repeat(19_999)}\u{1F6A2}y` },
+    });
+    let part = await read(navigator, "https://a.example/");
+    expect(part).toMatchObject({ textLeft: LIMITS.heldChars - 20_000, reason: expect.stringContaining("the text was cut at 400000 characters") });
+    let all = part.text!.length;
+    while (part.textLeft !== undefined) {
+      part = await navigator.navigate({ operation: "more" });
+      all += part.text!.length;
+    }
+    expect(all).toBe(LIMITS.heldChars);
+    expect(part).toMatchObject({ outcome: "partial", reason: "the text was cut at 400000 characters" });
+
+    // The same where the held text itself ends, and a space there is part of it.
+    for (const [path, length] of [["sign-at-the-limit", 399_999], ["space-at-the-cut", 20_001]] as const) {
+      const first = await read(navigator, `https://a.example/${path}`);
+      expect(first.textLeft, path).toBe(length - 20_000);
+      expect(first.reason, path).toContain(`the text was cut at ${length} characters`);
+    }
+
+    expect(await read(navigator, "https://a.example/sign")).toMatchObject({ text: "x".repeat(19_999), textLeft: 3 });
+    expect(await navigator.navigate({ operation: "more" })).toMatchObject({ outcome: "complete", text: "\u{1F6A2}y" });
   });
 });
 
@@ -607,7 +681,7 @@ describe("what a page says about itself, as data", () => {
 
   it("is not read from an answer far over what the limits allow", () => {
     expect(parsePageContent(JSON.stringify({ text: "x".repeat(4_000_000) })).text).toHaveLength(4_000_000);
-    expect(parsePageContent(JSON.stringify({ text: "x".repeat(5_000_000), page: { words: 1 } }))).toEqual({ url: "", title: "", text: "", textCut: false, links: [], linksCut: false });
+    expect(parsePageContent(JSON.stringify({ text: "x".repeat(8_000_000), page: { words: 1 } }))).toEqual({ url: "", title: "", text: "", textCut: false, links: [], linksCut: false });
   });
 
   it("tells a robots header that was not there from one the browser did not report", () => {
@@ -1000,7 +1074,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(tools.map((tool) => tool.name)).toEqual(["navigate"]);
     const schema = tools[0]!.inputSchema as { properties: Record<string, { enum?: string[]; maxLength?: number }>; required?: string[] };
     expect(Object.keys(schema.properties).sort()).toEqual(["operation", "ref", "url"]);
-    expect(schema.properties.operation!.enum).toEqual(["read", "follow", "close"]);
+    expect(schema.properties.operation!.enum).toEqual(["read", "follow", "more", "close"]);
     expect(schema.required).toEqual(["operation"]);
     expect((schema as { additionalProperties?: unknown }).additionalProperties).toBe(false);
     expect(tools[0]!.description).toContain(site.origin);
@@ -1085,7 +1159,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
 
   it("reports a cut capture as partial", async () => {
     const page = await read(`${site.origin}/long`);
-    expect(page).toMatchObject({ outcome: "partial", reason: expect.stringContaining("cut") });
+    expect(page).toMatchObject({ outcome: "partial", reason: "250 characters of the text are left; more gives the next part", textLeft: 250 });
     expect(page.text!.length).toBe(20_000);
 
     const label = await read(`${site.origin}/label`);
@@ -1094,7 +1168,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
 
     // A cut that falls on a space is still a cut.
     const boundary = await read(`${site.origin}/boundary`);
-    expect(boundary).toMatchObject({ outcome: "partial", reason: "the text was cut at 20000 characters", text: "x".repeat(20_000) });
+    expect(boundary).toMatchObject({ outcome: "partial", reason: "31 characters of the text are left; more gives the next part", text: "x".repeat(20_000) });
     const boundaryLabel = await read(`${site.origin}/boundary-label`);
     expect(boundaryLabel).toMatchObject({ outcome: "partial", reason: "a link's text was cut at 200 characters" });
     expect(boundaryLabel.links![0]!.text).toBe("n".repeat(200));
@@ -1111,6 +1185,51 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(many.links).toHaveLength(200);
     expect(many.links!.at(-1)).toMatchObject({ text: "n200", url: `${site.origin}/n/200` });
   });
+
+  it("reads on in a long page, and asks the site for nothing more", async () => {
+    let page = await read(`${site.origin}/manual`);
+    expect(page).toMatchObject({ outcome: "partial", status: 200 });
+    const link = page.links!.find((one) => one.text === "Tide table")!;
+    const before = [site.seen.length, outsider.seen.length];
+    const parts = [page.text!];
+    while (page.textLeft !== undefined) {
+      page = await navigate({ operation: "more" });
+      expect(page).toMatchObject({ source: `${site.origin}/manual`, title: "Manual", browser, driver });
+      parts.push(page.text!);
+    }
+    expect(page).toMatchObject({ outcome: "complete" });
+    expect(parts).toHaveLength(3);
+    expect(parts.slice(0, 2).join("")).not.toContain("spare key");
+    expect(parts[2]).toContain("The spare key hangs behind the chart.");
+    expect([site.seen.length, outsider.seen.length]).toEqual(before);
+    expect(await navigate({ operation: "more" })).toMatchObject({ outcome: "denied", reason: expect.stringContaining("no more text") });
+    expect(await navigate({ operation: "follow", ref: link.ref })).toMatchObject({ outcome: "complete", source: `${site.origin}/tides` });
+
+    // A sign of two places at the very end of what is held is left out whole.
+    expect(await read(`${site.origin}/sign-at-the-limit`)).toMatchObject({ outcome: "partial", textLeft: 379_999, reason: expect.stringContaining("the text was cut at 399999 characters") });
+    const endless = await read(`${site.origin}/endless`);
+    expect(endless).toMatchObject({ outcome: "partial", textLeft: 380_000, reason: expect.stringContaining("the text was cut at 400000 characters") });
+  }, 60_000);
+
+  it("keeps the text of a page whose addresses are too long to pass on", async () => {
+    const page = await read(`${site.origin}/long-addresses`);
+    expect(page).toMatchObject({ outcome: "partial", title: "Long addresses", reason: "the links and page were left out, because with them the answer would be too long to pass on", links: [] });
+    expect(page.text).toContain("The text is short.");
+    expect(page.page).toBeUndefined();
+  }, 60_000);
+
+  it("keeps every character of a long text that is not in English", async () => {
+    let page = await read(`${site.origin}/tide-in-japanese`);
+    const parts = [page.text!];
+    while (page.textLeft !== undefined) {
+      page = await navigate({ operation: "more" });
+      parts.push(page.text!);
+    }
+    const text = parts.join("");
+    expect(text).toHaveLength(300_000);
+    // Compared as a yes or no: a difference in a text this long takes minutes to print.
+    expect(text === "潮の満ち引き".repeat(50_000)).toBe(true);
+  }, 60_000);
 
   it("reports a failing page and an unreachable origin as blocked", async () => {
     expect(await read(`${site.origin}/broken`)).toMatchObject({ outcome: "blocked", source: `${site.origin}/broken`, status: 500 });
@@ -1351,7 +1470,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     const long = await read(`${site.origin}/about/long-heading`);
     expect(long).toMatchObject({ outcome: "complete", page: { headings: [{ level: 1, text: "n".repeat(200) }], cut: ["a heading's text was cut at 200 characters"] } });
     const text = await read(`${site.origin}/about/long-text`);
-    expect(text).toMatchObject({ outcome: "partial", reason: "the text was cut at 20000 characters", page: { words: 6_000 } });
+    expect(text).toMatchObject({ outcome: "partial", reason: "9999 characters of the text are left; more gives the next part", page: { words: 6_000 } });
     expect(text.page!.cut).toBeUndefined();
   }, 60_000);
 
