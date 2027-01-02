@@ -70,6 +70,24 @@ export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200 } as c
 
 const ABOUT_BLANK = "about:blank";
 
+/** Runs one call at a time, in the order they were made. A call that failed does not hold up the next. */
+export class Queue {
+  private last: Promise<unknown> = Promise.resolve();
+
+  run<T>(call: () => Promise<T>): Promise<T> {
+    const next = this.last.then(call);
+    this.last = next.catch(() => undefined);
+    return next;
+  }
+}
+
+/** Why a `follow` is denied when its `ref` is missing or is not a link of the page last read. */
+export function notALink(ref: string | undefined): string {
+  return `${ref === undefined ? "follow needs a ref" : `"${ref}" is not a link of the page last read`}; read the page again and use a ref from that result`;
+}
+
+export const READ_NEEDS_URL = "read needs a url";
+
 export interface NavigatorOptions {
   grant: Grant;
   /** Asks the provider for a browser session. Called on the first read, and again after `close`. */
@@ -90,14 +108,12 @@ export class Navigator {
   private observation = 0;
   private links = new Map<string, string>();
   private current: string = ABOUT_BLANK;
-  private queue: Promise<unknown> = Promise.resolve();
+  private readonly queue = new Queue();
 
   constructor(private readonly options: NavigatorOptions) {}
 
   navigate(request: NavigateRequest): Promise<NavigateResult> {
-    const next = this.queue.then(() => this.handle(request));
-    this.queue = next.catch(() => undefined);
-    return next;
+    return this.queue.run(() => this.handle(request));
   }
 
   /** Ends the browser session and answers with its receipt; undefined when none was open. The next read asks for a new one. */
@@ -119,11 +135,11 @@ export class Navigator {
     if (request.operation === "follow") {
       const target = request.ref === undefined ? undefined : this.links.get(request.ref);
       if (target === undefined) {
-        return { outcome: "denied", source: this.current, reason: `${request.ref === undefined ? "follow needs a ref" : `"${request.ref}" is not a link of the page last read`}; read the page again and use a ref from that result` };
+        return { outcome: "denied", source: this.current, reason: notALink(request.ref) };
       }
       return this.read(target);
     }
-    if (request.url === undefined) return { outcome: "denied", source: this.current, reason: "read needs a url" };
+    if (request.url === undefined) return { outcome: "denied", source: this.current, reason: READ_NEEDS_URL };
     return this.read(request.url);
   }
 

@@ -7,14 +7,18 @@
 //   calls.jsonl every command line this stand-in was run with
 //   boxes/      one record per box, the shape `status --json` prints
 //   files/      what `push` copied "into the box"
+//   pushed.jsonl  the contents of every file `push` carried: Pylot's own push
+//               passes them through command lines in the box, so they are as
+//               visible as a command line is
+//   bearer-<id> the secret the made-up navvi of a box answers to
 //
 // A box's navvi is one of two things. By default a made-up one that answers
 // the three MCP methods the provider uses and keeps a cookie like a browser
 // would. With `plan.guest: "real"` it is the repository's own pylot-guest and
 // `navvi mcp`, run on this machine, so a test can go through a real browser.
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomUUID } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -67,7 +71,12 @@ const RECIPES = {
   "browser-box": { kind: "runtime", port: 8080, profile: "fixture", previewPort: 3000, browser: "chromium", leaseSeconds: 2400 },
   "plain-box": { kind: "runtime", port: 8080, profile: "fixture", previewPort: 3000, leaseSeconds: 2400 },
   "closed-box": { kind: "runtime", port: 8080, profile: "fixture", browser: "chromium", leaseSeconds: 2400 },
+  // A box that holds a coding agent's credentials, and one that is given a declared credential.
+  "agent-box": { kind: "runtime", port: 8080, profile: "claude", previewPort: 3000, browser: "chromium", leaseSeconds: 2400 },
+  "keyed-box": { kind: "runtime", port: 8080, profile: "fixture", previewPort: 3000, browser: "chromium", leaseSeconds: 2400 },
 };
+/** What `recipes --secrets <name>` reports: the names of a recipe's declared credentials, never their values. */
+const BINDINGS = { "keyed-box": { RECIPE_API_KEY: true } };
 
 // ------------------------------------------------------------ the made-up navvi of a box
 
@@ -75,8 +84,8 @@ const RECIPES = {
 async function guest(id, configFile) {
   const config = read(configFile);
   rmSync(configFile, { force: true });
+  writeFileSync(join(state, `argv-${id}.json`), JSON.stringify(config.argv));
   if (plan.guest === "silent") return new Promise(() => setInterval(() => undefined, 60_000));
-  if (plan.guestListensAfterMs) await new Promise((tick) => setTimeout(tick, plan.guestListensAfterMs));
   const port = await freePort();
   if (plan.guest === "real") {
     // The box's own files are not there: run this repository's guest and command, with the arguments the provider wrote.
@@ -92,9 +101,26 @@ async function guest(id, configFile) {
   // The cookie jar of this box's browser; `plan.keepsCookies` makes every box share one, which no real box does.
   const jar = plan.keepsCookies ? join(state, "cookies.json") : join(state, `cookies-${id}.json`);
   const said = (method) => appendFileSync(join(state, `rpc-${id}.log`), `${method}\n`);
+  // As pylot-guest does: a key pair of its own, and the secret derived from it and the provider's public half.
+  const own = generateKeyPairSync("x25519");
+  const shared = diffieHellman({ privateKey: own.privateKey, publicKey: createPublicKey({ key: Buffer.from(config.key, "base64url"), type: "spki", format: "der" }) });
+  const secret = Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), "navvi pylot session", 32)).toString("base64url");
+  writeFileSync(join(state, `bearer-${id}`), secret);
+  // Like a real navvi, it counts its pages from one and names their links by that count.
+  let pages = 0;
+  let links = new Map();
   const navigate = (call) => {
-    if (call.operation !== "read") return { outcome: "denied", source: "about:blank", reason: "the made-up navvi only reads" };
+    if (call.operation === "follow") {
+      const target = links.get(call.ref);
+      if (target === undefined) return { outcome: "denied", source: "about:blank", reason: `"${call.ref}" is not a link of the page last read` };
+      call = { operation: "read", url: target };
+    }
     const url = new URL(call.url);
+    if (url.pathname === "/links") {
+      pages += 1;
+      links = new Map([[`p${pages}-l1`, `${url.origin}/from-box-${id}`]]);
+      return { outcome: "complete", source: url.href, status: 200, title: "Links", text: "One link.", links: [{ ref: `p${pages}-l1`, text: "Onward", url: `${url.origin}/from-box-${id}`, granted: true }], browser: "chromium", driver: "agent-browser" };
+    }
     if (url.pathname === "/outside") return { outcome: "denied", source: url.href, reason: `${url.origin} is not a granted origin` };
     if (url.pathname === "/probe") {
       const cookies = read(jar, {});
@@ -110,7 +136,8 @@ async function guest(id, configFile) {
     req.on("data", (chunk) => chunks.push(chunk));
     req.on("end", () => {
       const send = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
-      if (req.method !== "POST" || req.url !== "/rpc" || req.headers.authorization !== `Bearer ${config.secret}`) {
+      if (req.method === "GET" && req.url === "/key") return send(200, { key: own.publicKey.export({ type: "spki", format: "der" }).toString("base64url") });
+      if (req.method !== "POST" || req.url !== "/rpc" || req.headers.authorization !== `Bearer ${secret}`) {
         said(`refused ${req.method} ${req.url}`);
         return send(404, { error: "not found" });
       }
@@ -126,7 +153,9 @@ async function guest(id, configFile) {
               ? ((structuredContent) => ({ content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent }))(navigate(message.params.arguments))
               : undefined;
       if (result === undefined) return send(200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
-      setTimeout(() => send(200, { jsonrpc: "2.0", id: message.id, result }), plan.answersAfterMs ?? 0);
+      // `listsAfterMs`: a navvi that is up and takes this long to answer its first tool listing.
+      const wait = message.method === "tools/list" ? (plan.listsAfterMs ?? 0) : (plan.answersAfterMs ?? 0);
+      setTimeout(() => send(200, { jsonrpc: "2.0", id: message.id, result }), wait);
     });
   });
   await new Promise((listening) => server.listen(port, "127.0.0.1", listening));
@@ -156,6 +185,12 @@ async function main(argv) {
 
   if (command === "recipes") {
     if (plan.recipesFail) fail(plan.recipesFail);
+    if (args[0] === "--secrets") {
+      if (plan.secretsFail) fail(plan.secretsFail);
+      const bindings = (plan.bindings ?? BINDINGS)[args[1]] ?? {};
+      console.log(JSON.stringify({ recipe: args[1], bindings, ready: Object.values(bindings).every(Boolean) }));
+      return;
+    }
     return console.log(JSON.stringify(plan.recipes ?? RECIPES));
   }
   if (command === "up") {
@@ -164,14 +199,13 @@ async function main(argv) {
       const now = Date.now();
       save({ id, recipe: args[0], label: args[args.indexOf("--label") + 1], state: "ready", port: 8080, previewPort: 3000, createdAt: new Date(now).toISOString(), readyAt: new Date(now).toISOString(), expiresAt: new Date(now + (plan.leaseSeconds ?? 2400) * 1000).toISOString(), turns: [] });
     };
+    // Like Pylot's: the id is chosen and named here, before the box is asked for. A refusal leaves no box under it.
+    process.stderr.write(`Starting ${id}\n`);
+    if (plan.upTakesMs) await new Promise((tick) => setTimeout(tick, plan.upTakesMs));
     if (plan.upFails) {
-      if (plan.upLeavesBox) {
-        process.stderr.write(`Starting ${id}\n`);
-        start();
-      }
+      if (plan.upLeavesBox) start();
       fail(plan.upFails);
     }
-    process.stderr.write(`Starting ${id}\n`);
     start();
     return console.log(id);
   }
@@ -189,10 +223,14 @@ async function main(argv) {
   if (command === "down") {
     if (plan.downFails) fail(plan.downFails);
     if (box.state !== "terminated") {
-      Object.assign(box, { state: "terminated", stoppedAt: new Date().toISOString(), endReason: "operator_stop" });
+      // `downLeaves`: the state a stop leaves the box in; `downOmits`: what the record of the stop lacks.
+      Object.assign(box, { state: plan.downLeaves ?? "terminated", stoppedAt: new Date().toISOString(), endReason: "operator_stop" });
+      for (const field of plan.downOmits ?? []) delete box[field];
       save(box);
     }
     endGuest(box.id);
+    // `downFailsAfterStop`: the box stopped, and the command that asked for it did not hear so.
+    if (plan.downFailsAfterStop) fail(plan.downFailsAfterStop);
     return console.log(`${box.id} terminated`);
   }
   if (command === "turns") return console.log(JSON.stringify(box.turns));
@@ -203,6 +241,7 @@ async function main(argv) {
     if (plan.pushFails) fail(plan.pushFails);
     if (existsSync(inBox(box.id, dest))) fail(`${dest} exists in the devbox`);
     cpSync(source, inBox(box.id, dest), { recursive: true });
+    if (statSync(source).isFile()) appendFileSync(join(state, "pushed.jsonl"), `${JSON.stringify({ dest, contents: readFileSync(source, "utf8") })}\n`);
     return console.log(`Sent to ${dest}`);
   }
   if (command === "submit-exec") {

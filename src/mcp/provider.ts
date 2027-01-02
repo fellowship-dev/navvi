@@ -8,7 +8,9 @@ import type { NavigateRequest, NavigateResult } from "./navigator.js";
  *
  * A provider launches a browser for one session. Every provider has the same
  * operations: `launch`, `ready`, `endpoint`, `reconnect`, `expiry` and `close`,
- * which answers with a receipt. There is no default provider and no fallback:
+ * which answers with a receipt. A provider that hosts navvi has the same
+ * operations under the same names; its `endpoint` is always null and it has no
+ * `reconnect`. There is no default provider and no fallback:
  * `chooseProvider` returns the one provider that was named, or throws.
  *
  * A provider is one of two kinds. A `Provider` gives a browser, and this server
@@ -17,6 +19,9 @@ import type { NavigateRequest, NavigateResult } from "./navigator.js";
  * relays the tool. The session, the expiry and the close receipt are the same
  * for both.
  */
+
+/** The browsers a navvi starts itself, as a process beside it: what `local-process` gives, here or on a machine that hosts navvi. */
+export const OWN_BROWSERS: readonly BrowserName[] = ["camoufox", "chromium"];
 
 /** Who ended a session: the tool's caller, navvi itself, or the provider (an expiry). */
 export type EndedBy = "caller" | "navvi" | "provider";
@@ -35,7 +40,7 @@ export interface CloseReceipt {
   session: string;
   endedBy: EndedBy;
   reason: string;
-  /** When the close had finished, as an ISO 8601 time. */
+  /** When the close had finished, as an ISO 8601 time: the provider's own record of the stop where it has one, and otherwise when navvi last looked, which `reason` then says. */
   closedAt: string;
   browser: BrowserFate;
 }
@@ -103,11 +108,13 @@ export interface HostedNavvi {
   navigate(request: NavigateRequest): Promise<NavigateResult>;
 }
 
-/** A session on a machine that runs navvi itself. It has no DevTools endpoint: nothing on this machine talks to that browser. */
+/** A session on a machine that runs navvi itself. */
 export interface HostedSession {
   readonly id: string;
   readonly provider: string;
   readonly account: string;
+  /** Always null: nothing on this machine talks to that browser, so no DevTools endpoint is given. */
+  readonly endpoint: null;
   readonly expiry: Expiry;
   /** Resolves once the navvi on the provider's machine has answered a tool listing. A machine that is up is not ready. */
   ready(): Promise<HostedNavvi>;
@@ -127,12 +134,14 @@ export interface HostedProvider {
   /** Throws a `ProviderError` when `account` is not written the way this provider reads it. Called before anything starts. */
   accepts(account: string): void;
   /** Asks for a machine. The session is not ready yet; see `HostedSession.ready`. */
-  host(request: HostRequest): Promise<HostedSession>;
+  launch(request: HostRequest): Promise<HostedSession>;
+  /** Marks the kind: what `launch` gives is a machine that runs navvi, not a browser. */
+  readonly hosts: "navvi";
 }
 
 /** Whether a provider gives a machine that runs navvi, rather than a browser. */
 export function isHosted(provider: Provider | HostedProvider): provider is HostedProvider {
-  return "host" in provider;
+  return "hosts" in provider;
 }
 
 /** The provider setting is missing or wrong, or a provider cannot do what was asked. The message is written for the person running the server. */

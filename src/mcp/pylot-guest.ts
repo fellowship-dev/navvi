@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, timingSafeEqual, type KeyObject } from "node:crypto";
 import { readFileSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -14,28 +14,45 @@ import { pathToFileURL } from "node:url";
  * message in the body of a `POST /rpc`, and the server's answer to it in the
  * response.
  *
- * It adds no tool and reads no page. Every request needs the secret the
- * provider made for this session, so another program that can reach the port
- * cannot use the browser. Node built-ins only: it runs before anything else
- * in the box is known to work.
+ * It adds no tool and reads no page. Every message needs the session's secret,
+ * so another program that can reach the port cannot use the browser. The
+ * secret is never sent: the provider and this each make a key pair, exchange
+ * the public halves (the provider's in the configuration, this one's at
+ * `GET /key`) and derive the same secret from them. It is therefore in no
+ * file, no command line and no record of Pylot's. Node built-ins only: it runs
+ * before anything else in the box is known to work.
  */
 export interface GuestConfig {
   /** The port Pylot forwards, on every interface: Pylot reaches the box from outside its loopback. */
   port: number;
-  /** Made by the provider for one session; never written to a log. */
-  secret: string;
+  /** The public half of the key pair the provider made for this session. Not a secret. */
+  key: string;
   /** What to run after `node`: the path of navvi's command and its arguments, `mcp` first. */
   argv: string[];
 }
 
 export interface Guest {
   port: number;
+  /** The public half of this side's key pair, as `GET /key` answers with it. */
+  key: string;
   /** Resolves with the exit code of `navvi mcp` when it ends. */
   ended: Promise<number>;
   close(): Promise<void>;
 }
 
 const MAX_BODY = 1_048_576;
+
+/** A key pair for one session: the private half, and the public half as text to hand to the other side. */
+export function sessionKeys(): { privateKey: KeyObject; shown: string } {
+  const { publicKey, privateKey } = generateKeyPairSync("x25519");
+  return { privateKey, shown: publicKey.export({ type: "spki", format: "der" }).toString("base64url") };
+}
+
+/** The secret both sides derive: from this side's private half and the other side's public half. */
+export function sessionSecret(own: KeyObject, theirs: string): string {
+  const shared = diffieHellman({ privateKey: own, publicKey: createPublicKey({ key: Buffer.from(theirs, "base64url"), type: "spki", format: "der" }) });
+  return Buffer.from(hkdfSync("sha256", shared, Buffer.alloc(0), "navvi pylot session", 32)).toString("base64url");
+}
 
 function sameSecret(given: string, secret: string): boolean {
   const digest = (text: string) => createHash("sha256").update(text).digest();
@@ -48,6 +65,8 @@ function answer(res: ServerResponse, status: number, body: unknown): void {
 }
 
 export async function startGuest(config: GuestConfig, stderr: NodeJS.WritableStream = process.stderr): Promise<Guest> {
+  const keys = sessionKeys();
+  const secret = sessionSecret(keys.privateKey, config.key);
   const child: ChildProcess = spawn(process.execPath, config.argv, { stdio: ["pipe", "pipe", "pipe"] });
   child.stderr?.pipe(stderr, { end: false });
   /** Requests the server has not answered yet, by the JSON text of their id. */
@@ -77,9 +96,11 @@ export async function startGuest(config: GuestConfig, stderr: NodeJS.WritableStr
   });
 
   const handle = (req: IncomingMessage, res: ServerResponse): void => {
+    // The public half, for the provider to derive the secret. It gives nothing to anyone without the provider's private half.
+    if (req.method === "GET" && req.url === "/key") return answer(res, 200, { key: keys.shown });
     const bearer = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1];
     // The same answer for a wrong path and a wrong secret: nothing here says which it was.
-    if (req.method !== "POST" || req.url !== "/rpc" || bearer === undefined || !sameSecret(bearer, config.secret)) {
+    if (req.method !== "POST" || req.url !== "/rpc" || bearer === undefined || !sameSecret(bearer, secret)) {
       req.resume();
       return answer(res, 404, { error: "not found" });
     }
@@ -122,6 +143,7 @@ export async function startGuest(config: GuestConfig, stderr: NodeJS.WritableStr
   });
   return {
     port: (server.address() as AddressInfo).port,
+    key: keys.shown,
     ended,
     close: async () => {
       server.closeAllConnections();
@@ -137,7 +159,7 @@ export async function startGuest(config: GuestConfig, stderr: NodeJS.WritableStr
   };
 }
 
-/** `node pylot-guest.js <config file>`: reads the configuration, removes the file (it holds the secret) and serves until `navvi mcp` ends or this is told to stop. */
+/** `node pylot-guest.js <config file>`: reads the configuration, removes the file and serves until `navvi mcp` ends or this is told to stop. */
 async function main(path: string): Promise<number> {
   const config = JSON.parse(readFileSync(path, "utf8")) as GuestConfig;
   rmSync(path, { force: true });

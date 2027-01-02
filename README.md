@@ -254,12 +254,20 @@ navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.co
 ```
 
 `pylot` needs the `pylot` command on this machine and a browser recipe of your
-Pylot Worker that declares a preview port; the route and the recipe are always
-written out. The tool, the grant and the outcomes below are the same. What
-differs: the first `read` waits for the box (minutes, not seconds), the session
-ends when the box's lease does, a `close` receipt is written from Pylot's own
-record of the stop, and the grant holds the browser in the box, not the box:
-anything else in it has open outbound access.
+Pylot Worker that declares a preview port and holds no credentials; the route
+and the recipe are always written out. It is not in a published release yet:
+run it from a checkout, as [docs/providers.md](docs/providers.md#the-pylot-provider)
+shows. The tool, the grant and the outcomes below are the same. What differs:
+
+- The first `read` waits for the box, about four minutes. An MCP client gives
+  a tool call a time limit, often 60 seconds: raise it to ten minutes for this
+  provider. A client that gives up early gets its own timeout; the server goes
+  on starting the same box and answers a later read from it.
+- The session ends when the box's lease does, and a `close` receipt is written
+  from Pylot's own record of the stop.
+- The grant holds the browser in the box, not the box: anything else in it has
+  open outbound access.
+
 [docs/providers.md](docs/providers.md) is the contract every provider meets,
 with [what `pylot` does at each step and what it does not hold](docs/providers.md#the-pylot-provider),
 and says how navvi attaches to a browser it did not start and when it refuses
@@ -308,7 +316,8 @@ not drive Camoufox, so Playwright reads the page there. Visible text is what the
 page's body renders, and a link is a rendered `<a href>` with an http or https
 address, in document order, in both browsers. Camoufox starts without the ad
 blocker it bundles: in a browser's first seconds the blocker held a page's
-requests, and a page was read before they were sent. `--headed` shows the window.
+requests, and a page was read before they were sent. `--headed` shows the window
+with `local-process`; a provider that runs the browser on another machine refuses it.
 
 **What it does not do.** It does not sign in, fill forms, click, download or
 upload. A service worker's requests are held to the grant like any other, but a

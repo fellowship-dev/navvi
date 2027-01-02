@@ -5,7 +5,7 @@ import { startGateway, type Gateway } from "./gateway.js";
 import { isGranted, parseGrant, type Grant } from "./grant.js";
 import { localProcess } from "./local-process.js";
 import { Navigator } from "./navigator.js";
-import { chooseProvider, isHosted, ProviderError, type HostedProvider, type LaunchRequest, type Provider } from "./provider.js";
+import { chooseProvider, isHosted, ProviderError, type CloseCause, type CloseReceipt, type HostedProvider, type LaunchRequest, type Provider } from "./provider.js";
 import { pylot } from "./pylot.js";
 import { Relay } from "./relay.js";
 import { createMcpServer } from "./server.js";
@@ -58,18 +58,23 @@ export async function runMcp(options: McpOptions): Promise<void> {
     if (options.headed) throw new ProviderError(`--provider ${provider.name} runs the browser on another machine, which cannot show it; leave out --headed`);
     const log = (line: string): void => void options.stderr.write(`navvi mcp: ${line}\n`);
     // The one provider that was named. When it fails the read fails; no other provider and no browser on this machine is tried.
-    const relay = new Relay({ start: () => provider.host({ browser: options.browser, account, allowOrigins: options.allowOrigins, allowPrivateHosts: options.allowPrivateHosts, log }) });
-    return serve(options, relay, grant, `${options.browser} beside navvi on ${provider.name}:${account}`, async () => undefined);
+    const relay = new Relay({ start: () => provider.launch({ browser: options.browser, account, allowOrigins: options.allowOrigins, allowPrivateHosts: options.allowPrivateHosts, log }) });
+    return serve(options, relay, grant, `${options.browser} beside navvi on ${provider.name}:${account}`, (cause) => relay.stop(cause), async () => undefined);
   }
   const gateway = await startGateway(grant);
   const request = launchRequest(gateway, grant, { browser: options.browser, account, headed: options.headed });
   // The one provider that was named. When it fails the read fails; no other provider and no other browser is tried.
   const navigator = new Navigator({ grant, start: () => provider.launch(request), watch: gateway.watch });
-  return serve(options, navigator, grant, `${options.browser} from ${provider.name}${account === null ? "" : `:${account}`}`, () => gateway.close());
+  return serve(options, navigator, grant, `${options.browser} from ${provider.name}${account === null ? "" : `:${account}`}`, (cause) => navigator.close(cause), () => gateway.close());
 }
 
-/** Serves the tool over stdio until the client closes the stream or the process is told to stop, then ends the session and whatever `cleanup` holds. */
-async function serve(options: McpOptions, navigator: Navigator | Relay, grant: Grant, where: string, cleanup: () => Promise<void>): Promise<void> {
+/**
+ * Serves the tool over stdio until the client closes the stream or the process
+ * is told to stop, then ends the session with `stop` and whatever `cleanup`
+ * holds. A session that was not confirmed ended is named on stderr, with what
+ * its receipt says: nobody is left to read a tool result by then.
+ */
+async function serve(options: McpOptions, navigator: Navigator | Relay, grant: Grant, where: string, stop: (cause: CloseCause) => Promise<CloseReceipt | undefined>, cleanup: () => Promise<void>): Promise<void> {
   const server = createMcpServer(navigator, grant, options.version);
 
   const closed = new Promise<void>((done) => {
@@ -84,7 +89,12 @@ async function serve(options: McpOptions, navigator: Navigator | Relay, grant: G
   try {
     await closed;
   } finally {
-    await navigator.close({ by: "navvi", reason: "the server stopped" }).catch(() => undefined);
+    try {
+      const receipt = await stop({ by: "navvi", reason: "the server stopped" });
+      if (receipt !== undefined && receipt.browser !== "ended") options.stderr.write(`navvi mcp: the session ${receipt.session} on ${receipt.provider} was not confirmed ended: ${receipt.reason}\n`);
+    } catch (error) {
+      options.stderr.write(`navvi mcp: the session could not be closed: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
     await server.close().catch(() => undefined);
     await cleanup();
   }

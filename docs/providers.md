@@ -45,7 +45,7 @@ and leaving it out is itself an answer.
 
 | Operation | What it means |
 |---|---|
-| `launch` | Ask for a browser for one session, for the account that was named. The answer is a session with an id. It is not ready yet. A provider that gives a machine is asked for the machine. |
+| `launch` | Ask for a browser for one session, for the account that was named. The answer is a session with an id. It is not ready yet. A provider that gives a machine that runs navvi is asked for the machine, under the same name. |
 | `ready` | The browser has answered a command: it has shown the page that only navvi's gateway serves. A machine that exists, a process that runs or a port that is open is not ready. For a provider that gives a machine, ready is the navvi on that machine answering a tool listing; its browser is started by that navvi on the first read, under this same rule. |
 | `endpoint` | The browser's DevTools address, which navvi attaches to (below). `local-process` gives none, because it drives its browser itself and nothing else is meant to connect to it. `pylot` gives none: nothing on this machine talks to that browser. |
 | `reconnect` | Connect again, by session id, to a session that is still alive. A provider that cannot leaves the operation out. |
@@ -203,9 +203,13 @@ navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.co
   `cloudflare` route and refuses any other; Pylot's other route has another
   command set.
 - The recipe is a browser recipe of your Pylot Worker that declares a preview
-  port (`pylot devbox --provider cloudflare recipes` lists both). navvi asks
-  Pylot for its recipes first and starts no box for a recipe that is missing,
-  has no browser or has no preview port.
+  port (`pylot devbox --provider cloudflare recipes` lists both) and holds no
+  credentials. navvi asks Pylot for its recipes first and starts no box for a
+  recipe that is missing, has no browser or has no preview port. It starts
+  none for a recipe whose credential profile is not `fixture` or `none`, or
+  that Pylot gives declared credentials (`recipes --secrets <recipe>`, which
+  reports names only), or when Pylot does not answer that question: a browser
+  reads pages nobody here wrote, and goes only in a box that holds nothing.
 - Neither has a default, and there is no flag or environment variable beside
   `--provider`. Which Worker and which operator that is belongs to the `pylot`
   command installed on this machine; navvi runs that command and never reads
@@ -214,17 +218,32 @@ navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.co
 **What it needs.** The `pylot` command on `PATH`, set up for the Cloudflare
 route. A built navvi: the provider copies its own package files, the ones
 `npm pack` carries, into the box. In the box: Node 22 or newer, the npm
-registry and the browser's download.
+registry and the browser's download. The provider is not in a published
+release yet, so it is run from a checkout:
+
+```bash
+npm ci && npm run build
+node dist/bin/cli.js mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
+```
+
+**The client's time limit.** The first `read` of a session waits for the box:
+about four minutes in the runs below. An MCP client gives a tool call a time
+limit, and the MCP TypeScript SDK's default is 60 seconds. Give the call ten
+minutes (`timeout` in the request options of `callTool`, or your client's
+setting for tool calls). A client that gives up earlier gets its own timeout
+error; the server goes on starting the same box, starts no second one, and
+answers a later read from it. Reads after the first take about a second.
 
 **What it does.**
 
 | Step | What happens |
 |---|---|
-| `launch` | On the first `read`: `recipes`, then `up <recipe>` with a label. The box's id is the session's id, and its lease is read from `status`. A start that fails returns a failure naming what Pylot said; a box the failed start left behind is stopped. No other route, recipe or provider is tried, and no browser is started on this machine. |
+| `launch` | On the first `read`: `recipes`, `recipes --secrets <recipe>`, then `up <recipe>` with a label. The box's id is the session's id, and its lease is read from `status`. A start that fails returns a failure with what Pylot said. Pylot names the id it chose before it asks for the box, so navvi looks that id up: when Pylot has no such box, none was started; a box that was started is stopped and the stop is read back from its record; when neither can be confirmed, the failure names the box and the command that stops it. No other route, recipe or provider is tried, and no browser is started on this machine. |
 | `ready` | The package is copied in with `push` and installed with `npm install --omit=dev`, the browser is downloaded with the command this release pins, and `navvi mcp --provider local-process` is started in the box with the same `--browser`, `--allow-origin` and `--allow-private-host`. The session is ready when that navvi has answered a tool listing with `navigate` and nothing else. Pylot calling the box ready is not that. |
-| `read`, `follow` | Passed to the navvi in the box, and its answer is returned unchanged: the four outcomes, `refused`, the links and their refs are decided there. |
-| `expiry` | A lease and no idle end. The lease is fixed when the box starts; it is checked before every call, and a call is never sent to a box whose lease is over. |
-| `close` | `status`, `down`, `status`. The receipt is written from Pylot's record: `browser` is `ended` only when the record says `terminated`, `closedAt` is its `stoppedAt`, and `reason` repeats its `endReason`. When Pylot does not confirm the stop, `browser` is `unknown` and the reason gives the time the lease ends. |
+| `read`, `follow` | Passed to the navvi in the box, which decides the four outcomes, `refused` and the links. Its answer is returned as it is but for the links' refs: each box counts its pages from one, so this server names the links with its own count, and a ref from a box that is gone is never a link of the next one. A `follow` whose ref is not a link of the page last read, and a `read` with no address, are `denied` here and start no box. |
+| `expiry` | A lease and no idle end. The lease is fixed when the box starts; it is checked before every call, a call is never sent to a box whose lease is over, and a call that is on its way is given up when the lease ends. |
+| `close` | `status`, `down`, `status`. The receipt is written from Pylot's record: `browser` is `ended` only when the record says `terminated`, `closedAt` is its `stoppedAt`, and `reason` repeats its `endReason`. What the record leaves out the receipt does not supply: a missing reason or time is named as missing, and `closedAt` is then the time navvi read the record, which `reason` says. When Pylot does not confirm the stop, or is still stopping the box, `browser` is `unknown` and the reason gives the time the lease ends and the command that stops the box. A close always answers with a receipt, also when the `pylot` command can no longer be run. |
+| the server stopping | When the client closes the stream or the process is told to stop, the session is closed as above. A box that is still starting is waited for and stopped, and no step of its start runs after that. A session that was not confirmed ended is named on stderr with its receipt's reason. |
 
 **A box that ends by itself.** When the lease runs out, the container exits or
 the way into the box is lost, the read is `blocked` and carries the receipt,
@@ -243,14 +262,22 @@ seconds. It does carry HTTP, with `pylot devbox forward`, to the one port a
 recipe declares, and refuses a request without the operator's token.
 `src/mcp/pylot-guest.ts` runs in the box and puts the stdio of `navvi mcp`
 behind that port: one JSON-RPC message in a `POST`, its answer in the
-response. Every request carries a secret the provider makes for the session
-and copies into the box in a file, never in a command line; without it the
-answer is 404. The `forward` command listens on this machine's loopback for as
-long as the session lasts.
+response. Every message carries the session's secret; without it the answer is
+404. The secret is never sent. Pylot copies a file into a box through command
+lines there, so a secret in a file would be as visible as one in an argument.
+Instead the provider and the program in the box each make a key pair
+(X25519), exchange the public halves, the provider's in the settings file and
+the box's at `GET /key`, and derive the same secret from them. It is in no
+file, no command line and no record of Pylot's. It keeps another program in
+the box from using the browser through the port; it is no defence against
+Pylot itself, which carries the exchange. The `forward` command listens on
+this machine's loopback for as long as the session lasts.
 
 **What reaches the box.** navvi's package, the grant, the browser's name and
-the session's secret. No credential of this machine: the operator's token
-stays with the `pylot` command, which does not pass it on to the box.
+a public key. No credential of this machine: the operator's token stays with
+the `pylot` command, which does not pass it on to the box. What Pylot says
+when a command fails is repeated in messages and receipts as one short line,
+with anything that looks like a credential taken out.
 
 **What was observed**, on January 2, 2027, from one machine with the `pylot`
 command, on made-up pages served inside the box by two servers, one granted
@@ -282,13 +309,17 @@ without its own sandbox, so a page that escaped the browser, or any other
 program in the box, is not held to the grant. Also:
 
 - Every page in these runs was plain HTTP, as in the other tests.
-- A server that stops without warning (the process is killed) cannot stop its
-  box. The box runs until its lease ends, which is at most the recipe's lease.
+- A server that is killed cannot stop its box. The box runs until its lease
+  ends, which is at most the recipe's lease. A server that is told to stop
+  first waits for Pylot to answer a start that is under way, so that it can
+  stop the box: up to the five minutes `up` may wait for a free slot.
 - Each read goes through Pylot's Worker and takes a few tenths of a second
   longer than in the box. A read may take up to three minutes before the
   session is given up.
-- One session is one box, and a box is started for the first read even when
-  that read would be `denied`.
+- One session is one box, and a box is started for the first read of an
+  address even when the grant in the box will deny it.
+- The recipe check is Pylot's word: the credential profile in its list and
+  the names `recipes --secrets` reports. navvi does not look inside the box.
 - Not tried: a lease that runs out during a live read (the tests end it on a
   stand-in), the Chromium of a live box through this provider, a Worker whose
   boxes are all in use, and Windows.

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 import type { BrowserName } from "../input/schema.js";
 import type { BrowserFate } from "./driver.js";
 import type { NavigateRequest, NavigateResult } from "./navigator.js";
-import type { GuestConfig } from "./pylot-guest.js";
-import { ProviderError, type CloseCause, type CloseReceipt, type Expiry, type HostRequest, type HostedNavvi, type HostedProvider, type HostedSession } from "./provider.js";
+import { sessionKeys, sessionSecret, type GuestConfig } from "./pylot-guest.js";
+import { OWN_BROWSERS, ProviderError, type CloseCause, type CloseReceipt, type EndedBy, type Expiry, type HostRequest, type HostedNavvi, type HostedProvider, type HostedSession } from "./provider.js";
 
 /**
  * The `pylot` provider: a box of Pylot, our devbox tool, that runs the whole
@@ -21,13 +21,19 @@ import { ProviderError, type CloseCause, type CloseReceipt, type Expiry, type Ho
  * route is what `pylot devbox --provider` takes, the recipe is the box. Neither
  * has a default. Which Pylot Worker and which operator that is, is the
  * installed command's own configuration; navvi never reads it, and no
- * credential of this machine is sent to the box.
+ * credential of this machine is sent to the box. A recipe that Pylot gives
+ * credentials of its own (a credential profile, or declared bindings) is
+ * refused: a browser is put only in a box that holds none.
  *
  * The way in is `pylot devbox forward`, which carries HTTP to the one port a
  * recipe declares and is refused without the operator's token. `pylot-guest`
- * puts the stdio of `navvi mcp` behind that port.
+ * puts the stdio of `navvi mcp` behind that port, and answers only to a secret
+ * the two sides derive from a key exchange, so it is never sent or stored.
  */
 export const PYLOT = "pylot";
+
+/** The credential profiles of a box that holds no credential, in Pylot's list of recipes. */
+const BARE_PROFILES = ["fixture", "none"];
 
 /** The routes whose command set this file speaks. Pylot's other route has other commands and is not driven. */
 const ROUTES = ["cloudflare"] as const;
@@ -80,19 +86,69 @@ interface Said {
   stderr: string;
 }
 
+type Cli = (args: string[], limitMs: number, stop?: AbortSignal) => Promise<Said>;
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** The first thing a failed command said, without its `error:` and cut short: a line for a message, not a log. */
-function firstLine(said: Said): string {
-  const line = `${said.stderr}\n${said.stdout}`.split("\n").map((part) => part.trim()).find((part) => part !== "" && !part.startsWith("Turn ")) ?? `exit code ${said.code}`;
-  return line.replace(/^error:\s*/i, "").slice(0, 300);
+/**
+ * What another program said, made fit for a message or a receipt: one line,
+ * cut short, and with anything that could be a credential taken out. A box's
+ * id stays; any other long run of key-like characters does not.
+ */
+export function plain(text: string): string {
+  return text
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\b(bearer|basic)\s+\S+/gi, "$1 [removed]")
+    .replace(/\b([\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization)[\w-]*)(\s*[=:]\s*)\S+/gi, "$1$2[removed]")
+    .replace(/[A-Za-z0-9_+=-]{32,}/g, (run) => (UUID.test(run) ? run : "[removed]"))
+    .trim()
+    .slice(0, 300);
 }
 
-const message = (error: unknown): string => (error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error));
+/** The first thing a failed command said, without its `error:` and Pylot's progress lines: a line for a message, not a log. */
+function firstLine(said: Said): string {
+  const line = `${said.stderr}\n${said.stdout}`.split("\n").map((part) => part.trim()).find((part) => part !== "" && !part.startsWith("Turn ") && !part.startsWith("Starting ")) ?? `exit code ${said.code}`;
+  return plain(line.replace(/^error:\s*/i, ""));
+}
+
+const message = (error: unknown): string => plain(error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error));
+
+/** What Pylot's record says of a stop, and what it leaves out. */
+function recorded(box: BoxRecord): string {
+  if (box.endReason !== undefined && box.stoppedAt !== undefined) return `Pylot recorded ${plain(box.endReason)} at ${plain(box.stoppedAt)}`;
+  if (box.stoppedAt !== undefined) return `Pylot recorded the stop at ${plain(box.stoppedAt)} and no reason for it`;
+  const state = `Pylot says the box is ${plain(box.state ?? "in no state it names")}`;
+  return box.endReason !== undefined ? `${state}, with ${plain(box.endReason)} as the reason and no time; closedAt is when navvi read that` : `${state} and recorded neither a reason nor a time; closedAt is when navvi read that`;
+}
+
+/** Pylot's record of a box, or why there is none to go by: `gone` when Pylot says it has no such box. */
+async function look(cli: Cli, id: string, limitMs: number): Promise<{ record?: BoxRecord; gone?: true; why?: string }> {
+  let said: Said;
+  try {
+    said = await cli(["status", id, "--json"], limitMs);
+  } catch (error) {
+    return { why: message(error) };
+  }
+  if (said.code !== 0) {
+    const why = firstLine(said);
+    return /^No \w+ devbox matches/i.test(why) ? { gone: true, why } : { why };
+  }
+  try {
+    const record = JSON.parse(said.stdout) as BoxRecord;
+    return record !== null && typeof record === "object" ? { record } : { why: "its record is not one" };
+  } catch {
+    return { why: "its record could not be read" };
+  }
+}
+
+/** `down`, as what it said: a command that could not be run is a stop that was not confirmed. */
+async function down(cli: Cli, id: string, limitMs: number): Promise<Said> {
+  return cli(["down", id], limitMs).catch((error: unknown) => ({ code: 1, stdout: "", stderr: message(error) }));
+}
 
 /** The route and the recipe in `account`. Throws when it is not written `<route>/<recipe>` or names a route this file does not drive. */
 function parseAccount(account: string): { route: string; recipe: string } {
-  const match = /^([A-Za-z0-9-]+)\/([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(account);
+  const match = /^([A-Za-z0-9-]+)\/([a-z][a-z0-9-]{0,47})$/.exec(account);
   if (match === null) {
     throw new ProviderError(`--provider ${PYLOT} needs the route and the recipe of the box, written ${PYLOT}:<route>/<recipe>; neither has a default ("${account}" is not that)`);
   }
@@ -140,10 +196,13 @@ function stagePackage(root: string): string {
 
 class PylotSession implements HostedSession {
   readonly provider = PYLOT;
+  readonly endpoint = null;
   readonly expiry: Expiry;
   private readonly starting: Promise<HostedNavvi>;
   private receipt: Promise<CloseReceipt> | undefined;
   private closed = false;
+  /** Ends whatever the start is waiting for, when the session is closed under it. */
+  private readonly stopping = new AbortController();
   private forward: ChildProcess | undefined;
   private calls = 0;
 
@@ -152,7 +211,7 @@ class PylotSession implements HostedSession {
     readonly account: string,
     private readonly box: { route: string; port: number; createdAt: number; expiresAt: number; askedAt: number; stage: string },
     private readonly request: HostRequest,
-    private readonly cli: (args: string[], limitMs: number) => Promise<Said>,
+    private readonly cli: Cli,
     private readonly command: string,
     private readonly waits: PylotWaits,
     private readonly browserDownload: string,
@@ -179,7 +238,8 @@ class PylotSession implements HostedSession {
   /** A `pylot devbox` command that has to succeed for the start to go on. */
   private async step(what: string, args: string[], limitMs: number): Promise<Said> {
     if (this.closed) throw new Error("the session was closed while its box was starting");
-    const said = await this.cli(args, limitMs);
+    const said = await this.cli(args, limitMs, this.stopping.signal);
+    if (this.closed) throw new Error("the session was closed while its box was starting");
     if (said.code !== 0) throw new Error(`${what}: ${firstLine(said)}`);
     return said;
   }
@@ -206,14 +266,17 @@ class PylotSession implements HostedSession {
     // The package, then its dependencies and the browser, installed by the box from the registry it can reach.
     await this.step("navvi's package could not be copied into the box", ["push", id, join(box.stage, "navvi"), dest], waits.pushMs);
     const install = await this.submit("navvi could not be installed in the box", waits.provisionSeconds, ["sh", "-c", `cd ${dest} && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm install --omit=dev --no-audit --no-fund && ${this.browserDownload}`]);
-    const installed = await this.cli(["wait", id, install], (waits.provisionSeconds + 30) * 1000);
-    if (installed.code !== 0) throw new Error(`navvi could not be installed in the box (exit code ${installed.code}): ${installed.stderr.trim().split("\n").pop()?.slice(0, 300) || installed.stdout.trim().split("\n").pop()?.slice(0, 300) || "the install said nothing"}`);
+    const installed = await this.cli(["wait", id, install], (waits.provisionSeconds + 30) * 1000, this.stopping.signal);
+    if (this.closed) throw new Error("the session was closed while its box was starting");
+    if (installed.code !== 0) throw new Error(`navvi could not be installed in the box (exit code ${installed.code}): ${plain(installed.stderr.trim().split("\n").pop() || installed.stdout.trim().split("\n").pop() || "the install said nothing")}`);
 
-    // The same grant and the same browser, for the navvi in the box to parse and hold. The secret goes in a file, never in a command line.
-    const secret = randomBytes(32).toString("base64url");
+    // The same grant and the same browser, for the navvi in the box to parse and hold. Nothing in this file is a secret:
+    // Pylot copies a file through command lines in the box, so the session's secret is derived on both sides instead.
+    const keys = sessionKeys();
+    let secret: string | undefined;
     const config: GuestConfig = {
       port: box.port,
-      secret,
+      key: keys.shown,
       argv: [`${dest}/${CLI_ENTRY}`, "mcp", "--provider", "local-process", "--browser", request.browser, ...request.allowOrigins.flatMap((origin) => ["--allow-origin", origin]), ...request.allowPrivateHosts.flatMap((host) => ["--allow-private-host", host])],
     };
     const configFile = join(box.stage, "guest.json");
@@ -227,12 +290,21 @@ class PylotSession implements HostedSession {
     const guest = await this.submit("navvi could not be started in the box", 3_600, ["node", `${dest}/${GUEST_ENTRY}`, `${dest}.json`]);
 
     const url = await this.openForward();
+    const within = (limitMs: number): AbortSignal => AbortSignal.any([this.stopping.signal, AbortSignal.timeout(limitMs)]);
     const rpc = async (method: string, params: unknown, limitMs: number, notification = false): Promise<unknown> => {
+      if (secret === undefined) {
+        // The guest's public half; with this side's private half it gives the secret the guest answers to.
+        const shown = await fetch(`${url}/key`, { signal: within(limitMs) });
+        if (!shown.ok) throw new Error(`the box answered ${shown.status}`);
+        const theirs = ((await shown.json()) as { key?: unknown }).key;
+        if (typeof theirs !== "string") throw new Error("the box gave no key");
+        secret = sessionSecret(keys.privateKey, theirs);
+      }
       const body = { jsonrpc: "2.0", method, params, ...(notification ? {} : { id: ++this.calls }) };
-      const response = await fetch(`${url}/rpc`, { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(limitMs) });
+      const response = await fetch(`${url}/rpc`, { method: "POST", headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" }, body: JSON.stringify(body), signal: within(limitMs) });
       if (!response.ok) throw new Error(`the box answered ${response.status}`);
       const answer = (await response.json()) as { result?: unknown; error?: { message?: string } };
-      if (answer.error !== undefined) throw new Error(`${method} was refused: ${answer.error.message ?? "no reason given"}`);
+      if (answer.error !== undefined) throw new Error(`${method} was refused: ${plain(answer.error.message ?? "no reason given")}`);
       return answer.result;
     };
 
@@ -250,6 +322,7 @@ class PylotSession implements HostedSession {
         break;
       } catch (error) {
         if (error instanceof ProviderError) throw error;
+        if (this.closed) throw new Error("the session was closed while its box was starting");
         last = message(error);
         if (Date.now() >= deadline) {
           const turns = await this.cli(["turns", id], waits.controlMs).catch(() => undefined);
@@ -265,20 +338,23 @@ class PylotSession implements HostedSession {
         await new Promise((tick) => setTimeout(tick, 1_000));
       }
     }
+    // A close that came while the listing was on its way is not followed by "ready".
+    if (this.closed) throw new Error("the session was closed while its box was starting");
     request.log(`${PYLOT}: box ${id} is ready, ${Math.round((Date.now() - box.askedAt) / 1000)} s after it was asked for; its lease ends at ${this.leaseEnd()}`);
 
     return {
       navigate: async (call: NavigateRequest): Promise<NavigateResult> => {
-        // The lease was returned at launch: it is checked before every call, and no call outlives it.
+        if (this.closed) throw new Error("the session was closed");
+        // The lease was returned at launch: it is checked before every call, and a call is given up when it ends.
         const left = box.expiresAt - this.now();
         if (left <= 0) throw new Error(`the box's lease ended at ${this.leaseEnd()}`);
         let result: { isError?: boolean; structuredContent?: unknown; content?: Array<{ text?: string }> };
         try {
-          result = (await rpc("tools/call", { name: "navigate", arguments: call }, Math.min(waits.callMs, left + 5_000))) as typeof result;
+          result = (await rpc("tools/call", { name: "navigate", arguments: call }, Math.min(waits.callMs, left))) as typeof result;
         } catch (error) {
           throw new Error(`the navvi in the box did not answer: ${message(error)}`);
         }
-        if (result?.isError === true || result?.structuredContent === undefined) throw new Error(`the navvi in the box answered with an error: ${(result?.content?.[0]?.text ?? "no text").slice(0, 300)}`);
+        if (result?.isError === true || result?.structuredContent === undefined) throw new Error(`the navvi in the box answered with an error: ${plain(result?.content?.[0]?.text ?? "no text")}`);
         return result.structuredContent as NavigateResult;
       },
     };
@@ -312,53 +388,56 @@ class PylotSession implements HostedSession {
     });
   }
 
-  private async status(): Promise<BoxRecord> {
-    const said = await this.cli(["status", this.id, "--json"], this.waits.controlMs);
-    if (said.code !== 0) throw new Error(firstLine(said));
-    return JSON.parse(said.stdout) as BoxRecord;
-  }
-
-  /** Stops the box and writes the receipt from Pylot's own record of it: its state, when it stopped and why. */
+  /**
+   * Stops the box and writes the receipt from Pylot's own record of it: its
+   * state, when it stopped and why. What the record does not say, the receipt
+   * does not say either: the browser is `ended` only for a box Pylot records as
+   * terminated. It does not throw; a close that failed is a receipt that says so.
+   */
   private async end(cause: CloseCause): Promise<CloseReceipt> {
     this.closed = true;
+    this.stopping.abort();
     this.forward?.kill("SIGTERM");
-    rmSync(this.box.stage, { recursive: true, force: true });
+    // The start ends first, so that nothing of it runs after the box is stopped.
+    await this.starting.catch(() => undefined);
     const facts = { provider: PYLOT, account: this.account, session: this.id };
-    const recorded = (box: BoxRecord): string =>
-      box.endReason === undefined && box.stoppedAt === undefined ? `Pylot says the box is ${box.state ?? "in no state it names"} and has recorded no stop yet` : `Pylot recorded ${box.endReason ?? "no reason"} at ${box.stoppedAt ?? "no time"}`;
-    const fate = (box: BoxRecord | undefined): BrowserFate => (box?.state === "terminated" ? "ended" : "unknown");
-
-    let before: BoxRecord | undefined;
-    let unread = "";
+    const observed = (): string => new Date().toISOString();
+    const unconfirmed = (by: EndedBy, why: string): CloseReceipt => ({
+      ...facts,
+      endedBy: by,
+      reason: `${cause.reason}; pylot did not confirm that the box stopped (${why}). Its lease ends at ${this.leaseEnd()}; closedAt is when navvi last looked. Stop it with: ${this.command} devbox --provider ${this.box.route} down ${this.id}`,
+      closedAt: observed(),
+      browser: "unknown",
+    });
     try {
-      before = await this.status();
+      rmSync(this.box.stage, { recursive: true, force: true });
+      let seen = await look(this.cli, this.id, this.waits.controlMs);
       // A box whose lease is over is stopped a few seconds later: wait for the record of it.
-      for (const until = Date.now() + this.waits.settleMs; before.state === "terminating" && Date.now() < until; ) {
+      const waited = Date.now();
+      while (seen.record?.state === "terminating" && Date.now() - waited < this.waits.settleMs) {
         await new Promise((tick) => setTimeout(tick, 1_000));
-        before = await this.status();
+        seen = await look(this.cli, this.id, this.waits.controlMs);
       }
-    } catch (error) {
-      unread = message(error);
-    }
-    if (before?.state === "terminated" || before?.state === "terminating") {
-      // It had ended before this close: the receipt says who ended it, not who noticed.
-      return { ...facts, endedBy: "provider", reason: `the box had ended before this close: ${recorded(before)} (${cause.reason})`, closedAt: before.stoppedAt ?? new Date().toISOString(), browser: fate(before) };
-    }
+      const before = seen.record;
+      if (before?.state === "terminated") {
+        // It had ended before this close: the receipt says who ended it, not who noticed.
+        return { ...facts, endedBy: "provider", reason: `the box had ended before this close: ${recorded(before)} (${cause.reason})`, closedAt: before.stoppedAt ?? observed(), browser: "ended" };
+      }
+      // Pylot began this stop, not the close, and has not recorded it as done.
+      if (before?.state === "terminating") return unconfirmed("provider", `Pylot was already stopping it, and had not recorded the stop ${Math.round((Date.now() - waited) / 1000)} s later`);
 
-    const down = await this.cli(["down", this.id], this.waits.controlMs);
-    let after: BoxRecord | undefined;
-    try {
-      after = await this.status();
+      const stop = await down(this.cli, this.id, this.waits.controlMs);
+      const after = await look(this.cli, this.id, this.waits.controlMs);
+      if (after.record?.state === "terminated") {
+        // A lease that ran out in the same moment is Pylot's stop, not this one. With no reason recorded, this stop is the cause only if Pylot accepted it.
+        const why = after.record.endReason;
+        const own = why === "operator_stop" || (why === undefined && stop.code === 0);
+        return { ...facts, endedBy: own ? cause.by : "provider", reason: `${cause.reason}; ${recorded(after.record)}`, closedAt: after.record.stoppedAt ?? observed(), browser: "ended" };
+      }
+      return unconfirmed(cause.by, stop.code !== 0 ? firstLine(stop) : after.record === undefined ? `its record could not be read: ${after.why ?? "no reason given"}` : `its state is ${plain(after.record.state ?? "not given")}`);
     } catch (error) {
-      unread = message(error);
+      return unconfirmed(cause.by, `the close failed: ${message(error)}`);
     }
-    if (after?.state === "terminated") {
-      // A lease that ran out in the same moment is Pylot's stop, not this one.
-      const own = after.endReason === undefined || after.endReason === "operator_stop";
-      return { ...facts, endedBy: own ? cause.by : "provider", reason: `${cause.reason}; ${recorded(after)}`, closedAt: after.stoppedAt ?? new Date().toISOString(), browser: "ended" };
-    }
-    const why = down.code !== 0 ? firstLine(down) : after === undefined ? `its record could not be read: ${unread}` : `its state is ${after.state ?? "not given"}`;
-    return { ...facts, endedBy: cause.by, reason: `${cause.reason}; pylot did not confirm that the box stopped (${why}). Its lease ends at ${this.leaseEnd()}`, closedAt: new Date().toISOString(), browser: "unknown" };
   }
 }
 
@@ -368,25 +447,36 @@ export function pylot(options: PylotOptions): HostedProvider {
   return {
     name: PYLOT,
     account: "required",
-    browsers: ["camoufox", "chromium"],
+    hosts: "navvi",
+    // The navvi in the box starts its browser itself, as `local-process` does here.
+    browsers: OWN_BROWSERS,
     accepts: (account) => void parseAccount(account),
-    async host(request) {
+    async launch(request) {
       const { route, recipe } = parseAccount(request.account);
-      const cli = (args: string[], limitMs: number): Promise<Said> =>
+      const cli: Cli = (args, limitMs, stop) =>
         new Promise<Said>((done, failed) => {
           const child = spawn(command, ["devbox", "--provider", route, ...args], { stdio: ["ignore", "pipe", "pipe"] });
           let stdout = "";
           let stderr = "";
-          const timer = setTimeout(() => child.kill("SIGKILL"), limitMs);
+          let ended = "";
+          const end = (why: string) => () => {
+            ended = why;
+            child.kill("SIGKILL");
+          };
+          const timer = setTimeout(end(`no answer within ${Math.round(limitMs / 1000)} s`), limitMs);
+          const stopped = end("the session was closed");
+          if (stop?.aborted) stopped();
+          else stop?.addEventListener("abort", stopped, { once: true });
           child.stdout.on("data", (chunk) => (stdout += chunk));
           child.stderr.on("data", (chunk) => (stderr += chunk));
           child.once("error", (error: NodeJS.ErrnoException) => {
             clearTimeout(timer);
             failed(new ProviderError(error.code === "ENOENT" ? `--provider ${PYLOT} drives the ${command} command, and it was not found on this machine. Nothing else was tried` : `the ${command} command could not be run: ${error.message}`));
           });
-          child.once("close", (code, signal) => {
+          child.once("close", (code) => {
             clearTimeout(timer);
-            done({ code: code ?? 1, stdout, stderr: signal === "SIGKILL" ? `${stderr}\nerror: no answer within ${Math.round(limitMs / 1000)} s` : stderr });
+            stop?.removeEventListener("abort", stopped);
+            done(ended === "" ? { code: code ?? 1, stdout, stderr } : { code: code === 0 || code === null ? 1 : code, stdout, stderr: `error: ${ended}` });
           });
         });
       const untried = `No box was started, and no other provider, route or recipe was tried`;
@@ -401,36 +491,52 @@ export function pylot(options: PylotOptions): HostedProvider {
         } catch {
           throw new ProviderError(`pylot's list of recipes on ${route} could not be read. ${untried}`);
         }
-        const entry = recipes[recipe];
+        const entry = recipes[recipe] as { previewPort?: number; browser?: string; profile?: string } | undefined;
         if (entry === undefined) throw new ProviderError(`pylot on ${route} has no recipe "${recipe}" (it has ${Object.keys(recipes).join(", ") || "none"}). ${untried}`);
         if (!entry.browser) throw new ProviderError(`the recipe "${recipe}" is not a browser recipe, by Pylot's own list. ${untried}`);
         const port = entry.previewPort;
         if (port === undefined || !Number.isInteger(port)) throw new ProviderError(`the recipe "${recipe}" declares no preview port, and that port is the only way into a box. ${untried}`);
+        // A browser reads pages that nobody here wrote: it goes only in a box that holds no credential.
+        if (!BARE_PROFILES.includes(entry.profile ?? "")) throw new ProviderError(`the recipe "${recipe}" runs with Pylot's credential profile "${plain(entry.profile ?? "not given")}", and navvi puts a browser only in a box that holds no credential (profile ${BARE_PROFILES.join(" or ")}). ${untried}`);
+        const bound = await cli(["recipes", "--secrets", recipe], waits.controlMs);
+        let bindings: Record<string, unknown> | undefined;
+        try {
+          const report = JSON.parse(bound.stdout) as { recipe?: string; bindings?: Record<string, unknown> };
+          if (report.recipe === recipe && report.bindings !== null && typeof report.bindings === "object" && !Array.isArray(report.bindings)) bindings = report.bindings;
+        } catch {
+          bindings = undefined;
+        }
+        if (bindings === undefined) throw new ProviderError(`pylot did not say which credentials the recipe "${recipe}" is given (${firstLine(bound)}), so it is not known to hold none. ${untried}`);
+        // Names only: Pylot's report has no values.
+        if (Object.keys(bindings).length > 0) throw new ProviderError(`the recipe "${recipe}" is given credentials by Pylot (${Object.keys(bindings).map(plain).join(", ")}), and navvi puts a browser only in a box that holds none. ${untried}`);
 
         // The label is how a box whose id was lost would be found.
         const up = await cli(["up", recipe, "--label", `navvi-${randomUUID().slice(0, 8)}`], waits.upMs);
         const id = up.stdout.trim().split(/\s+/).pop() ?? "";
-        const stopLeft = async (left: string | undefined): Promise<string> => {
-          if (left === undefined) return "No box was started";
-          const down = await cli(["down", left], waits.controlMs).catch(() => undefined);
-          return down?.code === 0 ? `The box it had started, ${left}, was stopped` : `The box it had started, ${left}, could not be stopped and runs until its lease ends`;
+        const hint = (left: string): string => `if it runs, it runs until its lease ends; stop it with: ${command} devbox --provider ${route} down ${left}`;
+        /** What became of the box a failed start may have left. Pylot names the id before it asks for the box, so the id alone is not a box. */
+        const leftBehind = async (left: string | undefined): Promise<string> => {
+          if (left === undefined) return "Pylot named no box, so none is known to have started";
+          const seen = await look(cli, left, waits.controlMs);
+          if (seen.gone) return `Pylot has no box under the id it had chosen (${left}): no box was started`;
+          if (seen.record === undefined) return `Whether box ${left} was started could not be read (${seen.why ?? "no reason given"}); ${hint(left)}`;
+          if (seen.record.state === "terminated") return `The box it had started, ${left}, is stopped: ${recorded(seen.record)}`;
+          const stop = await down(cli, left, waits.controlMs);
+          const after = await look(cli, left, waits.controlMs);
+          if (after.record?.state === "terminated") return `The box it had started, ${left}, was stopped: ${recorded(after.record)}`;
+          return `Box ${left} was started, and Pylot did not confirm that it stopped (${stop.code !== 0 ? firstLine(stop) : (after.why ?? `its state is ${plain(after.record?.state ?? "not given")}`)}); ${hint(left)}`;
         };
         if (up.code !== 0 || !UUID.test(id)) {
-          // A start that failed can have left a box behind; Pylot names it as it starts it.
-          const left = /Starting ([0-9a-f-]{36})/.exec(up.stderr)?.[1];
-          throw new ProviderError(`pylot did not start a box on ${request.account}: ${firstLine(up)}. ${await stopLeft(left)}, and nothing else was tried`);
+          const left = /Starting ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/.exec(up.stderr)?.[1];
+          throw new ProviderError(`pylot did not start a box on ${request.account}: ${firstLine(up)}. ${await leftBehind(left)}. No other provider, route or recipe was tried`);
         }
-        let record: BoxRecord;
-        try {
-          const said = await cli(["status", id, "--json"], waits.controlMs);
-          if (said.code !== 0) throw new Error(firstLine(said));
-          record = JSON.parse(said.stdout) as BoxRecord;
-          if (Number.isNaN(Date.parse(record.createdAt ?? "")) || Number.isNaN(Date.parse(record.expiresAt ?? ""))) throw new Error("it gives no lease");
-        } catch (error) {
-          throw new ProviderError(`pylot started box ${id} and its record could not be read (${message(error)}), so its lease is not known. ${await stopLeft(id)}, and nothing else was tried`);
+        const seen = await look(cli, id, waits.controlMs);
+        const record = seen.record;
+        if (record === undefined || Number.isNaN(Date.parse(record.createdAt ?? "")) || Number.isNaN(Date.parse(record.expiresAt ?? ""))) {
+          throw new ProviderError(`pylot started box ${id} and its record ${record === undefined ? `could not be read (${seen.why ?? "no reason given"})` : "gives no lease"}, so its lease is not known. ${await leftBehind(id)}. No other provider, route or recipe was tried`);
         }
         const box = { route, port, createdAt: Date.parse(record.createdAt!), expiresAt: Date.parse(record.expiresAt!), askedAt, stage };
-        request.log(`${PYLOT}: box ${id} was started on ${request.account}; its lease ends at ${record.expiresAt}`);
+        request.log(`${PYLOT}: box ${id} was started on ${request.account}; its lease ends at ${new Date(Date.parse(record.expiresAt!)).toISOString()}`);
         return new PylotSession(id, request.account, box, request, cli, command, waits, options.browserDownload(request.browser), options.now ?? Date.now);
       } catch (error) {
         rmSync(stage, { recursive: true, force: true });

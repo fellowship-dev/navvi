@@ -9,12 +9,13 @@ import { browserPins } from "../bin/cli.js";
 import { defaultBrowser } from "../src/input/schema.js";
 import { builtInProviders } from "../src/mcp/index.js";
 import type { NavigateResult } from "../src/mcp/navigator.js";
+import { PROBE_URL } from "../src/mcp/gateway.js";
 import { probeHosted } from "../src/mcp/probe.js";
 import { chooseProvider, isHosted, type CloseReceipt, type HostRequest, type HostedProvider } from "../src/mcp/provider.js";
-import { pylot, type PylotOptions } from "../src/mcp/pylot.js";
-import { startGuest } from "../src/mcp/pylot-guest.js";
+import { plain, pylot, type PylotOptions } from "../src/mcp/pylot.js";
+import { sessionKeys, sessionSecret, startGuest, type Guest } from "../src/mcp/pylot-guest.js";
 import { Relay } from "../src/mcp/relay.js";
-import { cli, html, listen, REPO, type Site } from "./mcp-helpers.js";
+import { cli, FALLBACK_SEEN, html, listen, REPO, type Site } from "./mcp-helpers.js";
 
 /**
  * The `pylot` provider with the `pylot` command replaced by a stand-in
@@ -48,6 +49,12 @@ interface Stub {
   rewrite(id: string, change: Record<string, unknown>): void;
   /** The methods the made-up navvi of a box was asked, in order. */
   asked(id: string): string[];
+  /** The command line the navvi of a box was started with. */
+  argv(id: string): string[];
+  /** The secret the made-up navvi of a box answers to. */
+  bearer(id: string): string;
+  /** What `push` carried as files: where to, and their contents. */
+  pushed(): Array<{ dest: string; contents: string }>;
   cleanup(): void;
 }
 
@@ -77,6 +84,9 @@ function makeStub(): Stub {
     box,
     rewrite: (id, change) => writeFileSync(boxFile(id), JSON.stringify({ ...box(id), ...change })),
     asked: (id) => (existsSync(join(dir, `rpc-${id}.log`)) ? readFileSync(join(dir, `rpc-${id}.log`), "utf8").trim().split("\n") : []),
+    argv: (id) => JSON.parse(readFileSync(join(dir, `argv-${id}.json`), "utf8")) as string[],
+    bearer: (id) => readFileSync(join(dir, `bearer-${id}`), "utf8"),
+    pushed: () => (existsSync(join(dir, "pushed.jsonl")) ? readFileSync(join(dir, "pushed.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { dest: string; contents: string }) : []),
     cleanup: () => {
       // Whatever a test left running: the made-up navvi of each box, and each forward.
       for (const file of readdirSync(dir)) {
@@ -143,7 +153,7 @@ describe("naming the pylot provider", () => {
 describe("a box that cannot be launched", () => {
   const blocked = async (over: Partial<PylotOptions> = {}, asked: Partial<HostRequest> = {}): Promise<NavigateResult> => {
     const named = provider(stub, over);
-    const relay = new Relay({ start: () => named.host(request(asked)) });
+    const relay = new Relay({ start: () => named.launch(request(asked)) });
     return relay.navigate({ operation: "read", url: "https://example.com/" });
   };
 
@@ -151,11 +161,40 @@ describe("a box that cannot be launched", () => {
     stub.plan({ upFails: "The Worker did not accept this operator token, or the origin is wrong" });
     const result = await blocked();
     expect(result.outcome).toBe("blocked");
-    expect(result.reason).toMatch(/pylot did not start a box on cloudflare\/browser-box: The Worker did not accept this operator token, or the origin is wrong\. No box was started, and nothing else was tried/);
+    // Pylot names the id it chose before it asks for the box. The id is looked up, and Pylot has no such box.
+    expect(result.reason).toMatch(/^pylot did not start a box on cloudflare\/browser-box: The Worker did not accept this operator token, or the origin is wrong\. Pylot has no box under the id it had chosen \([0-9a-f-]{36}\): no box was started\. No other provider, route or recipe was tried$/);
     // Nothing was started, so there is nothing to end and no receipt.
     expect(result.receipt).toBeUndefined();
-    expect(commands(stub)).toEqual(["recipes", "up"]);
+    expect(commands(stub)).toEqual(["recipes", "recipes", "up", "status"]);
+    expect(commands(stub)).not.toContain("down");
     expect(stub.boxes()).toEqual([]);
+  });
+
+  it("does not say which it was when Pylot cannot be asked whether the box exists", async () => {
+    stub.plan({ upFails: "The connection to the Worker failed (ECONNRESET)", upLeavesBox: true, statusFails: "The connection to the Worker failed (ECONNRESET)" });
+    const result = await blocked();
+    const [left] = stub.boxes();
+    expect(result.reason).toContain(`Whether box ${left!.id} was started could not be read (The connection to the Worker failed (ECONNRESET)); if it runs, it runs until its lease ends; stop it with: ${stub.command} devbox --provider cloudflare down ${left!.id}. No other provider`);
+  });
+
+  it("names the box and how to stop it when the stop of a box a failed start left is not confirmed", async () => {
+    stub.plan({ upFails: "The connection to the Worker failed (ECONNRESET)", upLeavesBox: true, downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    const result = await blocked();
+    const [left] = stub.boxes();
+    expect(left!.state).toBe("ready");
+    expect(result.reason).toContain(`Box ${left!.id} was started, and Pylot did not confirm that it stopped (Cloudflare did not confirm shutdown of this devbox); if it runs, it runs until its lease ends; stop it with: ${stub.command} devbox --provider cloudflare down ${left!.id}. No other provider`);
+    expect(commands(stub)).toEqual(["recipes", "recipes", "up", "status", "down", "status"]);
+  });
+
+  it("takes what could be a credential out of what Pylot said before it is repeated", async () => {
+    const token = "pAt_9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc";
+    stub.plan({ upFails: `upstream refused: token=${token} (authorization: Bearer ${token})` });
+    const result = await blocked();
+    expect(result.reason).toContain("upstream refused: token=[removed]");
+    expect(JSON.stringify(result)).not.toContain(token);
+    expect(JSON.stringify(result)).not.toContain(token.slice(0, 16));
+    // A box's id is not taken out, and a long key with no label is.
+    expect(plain(`box 1d96dcbf-4e61-44d9-8da4-efbab1dd3c51 said ${token}\nsecond line`)).toBe("box 1d96dcbf-4e61-44d9-8da4-efbab1dd3c51 said [removed] second line");
   });
 
   it("stops the box a failed start left behind, and says so", async () => {
@@ -163,20 +202,31 @@ describe("a box that cannot be launched", () => {
     const result = await blocked();
     expect(result.outcome).toBe("blocked");
     const [left] = stub.boxes();
-    expect(result.reason).toContain(`The box it had started, ${left!.id}, was stopped, and nothing else was tried`);
+    // The stop is read back from Pylot's record, not taken from the stop command's word.
+    expect(result.reason).toContain(`The box it had started, ${left!.id}, was stopped: Pylot recorded operator_stop at ${left!.stoppedAt}. No other provider, route or recipe was tried`);
     expect(left).toMatchObject({ state: "terminated", endReason: "operator_stop" });
-    expect(commands(stub)).toEqual(["recipes", "up", "down"]);
+    expect(commands(stub)).toEqual(["recipes", "recipes", "up", "status", "down", "status"]);
   });
 
   it.each([
-    ["is not on the Worker", "cloudflare/nowhere", /has no recipe "nowhere" \(it has browser-box, plain-box, closed-box\)\. No box was started, and no other provider, route or recipe was tried/],
+    ["is not on the Worker", "cloudflare/nowhere", /has no recipe "nowhere" \(it has browser-box, plain-box, closed-box, agent-box, keyed-box\)\. No box was started, and no other provider, route or recipe was tried/],
     ["has no browser", "cloudflare/plain-box", /"plain-box" is not a browser recipe, by Pylot's own list\. No box was started/],
     ["declares no port to forward", "cloudflare/closed-box", /"closed-box" declares no preview port, and that port is the only way into a box\. No box was started/],
+    ["holds an agent's credentials", "cloudflare/agent-box", /"agent-box" runs with Pylot's credential profile "claude", and navvi puts a browser only in a box that holds no credential \(profile fixture or none\)\. No box was started/],
+    ["is given a credential by Pylot", "cloudflare/keyed-box", /"keyed-box" is given credentials by Pylot \(RECIPE_API_KEY\), and navvi puts a browser only in a box that holds none\. No box was started/],
   ])("does not start a box for a recipe that %s", async (_what, account, said) => {
     const result = await blocked({}, { account });
     expect(result.outcome).toBe("blocked");
     expect(result.reason).toMatch(said);
-    expect(commands(stub)).toEqual(["recipes"]);
+    expect(commands(stub)).not.toContain("up");
+    expect(stub.boxes()).toEqual([]);
+  });
+
+  it("does not start a box when Pylot does not say which credentials the recipe is given", async () => {
+    stub.plan({ secretsFail: "Expected binding readiness from a matching Cloudflare Worker" });
+    const result = await blocked();
+    expect(result.reason).toMatch(/pylot did not say which credentials the recipe "browser-box" is given \(Expected binding readiness from a matching Cloudflare Worker\), so it is not known to hold none\. No box was started/);
+    expect(commands(stub)).toEqual(["recipes", "recipes"]);
   });
 
   it("says so when the pylot command is not on this machine, and starts no browser here in its place", async () => {
@@ -210,21 +260,24 @@ describe("a box that cannot be launched", () => {
 
 describe("ready", () => {
   it("is the navvi in the box answering a tool listing, not the box being up", async () => {
-    // Pylot calls this box ready from the moment it exists; its navvi listens a second and a half later.
-    stub.plan({ guestListensAfterMs: 1_500 });
+    // Pylot calls this box ready from the moment it exists, and its navvi is up; it answers its tool listing a second and a half later.
+    stub.plan({ listsAfterMs: 1_500 });
     const asked = request();
-    const session = await provider(stub).host(asked);
+    const session = await provider(stub).launch(asked);
     expect(stub.box(session.id).state).toBe("ready");
-    const started = Date.now();
     let ready = false;
     const waiting = session.ready().then(() => (ready = true));
-    await new Promise((tick) => setTimeout(tick, 1_000));
-    // The box has been "ready" for a second and nothing has listed its tools: the session is not ready.
-    expect(stub.asked(session.id)).not.toContain("tools/list");
-    expect(ready).toBe(false);
-    await waiting;
-    expect(Date.now() - started).toBeGreaterThanOrEqual(1_400);
+    // Wait until the listing has been asked for, and half a second more.
+    for (const until = Date.now() + 15_000; Date.now() < until && !stub.asked(session.id).includes("tools/list"); ) await new Promise((tick) => setTimeout(tick, 50));
+    const listed = Date.now();
+    await new Promise((tick) => setTimeout(tick, 500));
+    // The box has been "ready" all along, its navvi has answered `initialize`, and the listing has not come back: the session is not ready.
     expect(stub.asked(session.id)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+    expect(ready).toBe(false);
+    expect(asked.lines.join("\n")).not.toContain("is ready");
+    await waiting;
+    expect(Date.now() - listed).toBeGreaterThanOrEqual(1_300);
+    expect(stub.asked(session.id).slice(-3)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
     expect(asked.lines.join("\n")).toMatch(new RegExp(`pylot: box ${session.id} is ready, \\d+ s after it was asked for; its lease ends at ${stub.box(session.id).expiresAt.replace(".", "\\.")}`));
     await session.close({ by: "navvi", reason: "the test was done" });
   });
@@ -232,7 +285,7 @@ describe("ready", () => {
   it("fails, and stops the box, when the navvi in the box never answers", async () => {
     stub.plan({ guest: "silent" });
     const named = provider(stub, { waits: { readyMs: 2_000 } });
-    const relay = new Relay({ start: () => named.host(request()) });
+    const relay = new Relay({ start: () => named.launch(request()) });
     const result = await relay.navigate({ operation: "read", url: "https://example.com/" });
     expect(result.outcome).toBe("blocked");
     expect(result.reason).toMatch(/the navvi in the box did not answer a tool listing within 2 s of being started \(the box answered 503\); Pylot says its command is running/);
@@ -243,7 +296,7 @@ describe("ready", () => {
 
   it("fails when the navvi in the box lists other tools than this server", async () => {
     stub.plan({ tools: ["navigate", "evaluate"] });
-    const session = await provider(stub).host(request());
+    const session = await provider(stub).launch(request());
     await expect(session.ready()).rejects.toThrow(/the navvi in the box lists navigate, evaluate, and this server has navigate alone/);
     await session.close({ by: "navvi", reason: "the test was done" });
   });
@@ -254,7 +307,7 @@ describe("ready", () => {
 describe("a read through the box", () => {
   it("hands the navvi in the box the same grant and browser, and returns its answer unchanged", async () => {
     const named = provider(stub);
-    const relay = new Relay({ start: () => named.host(request({ browser: "camoufox" })) });
+    const relay = new Relay({ start: () => named.launch(request({ browser: "camoufox" })) });
     const result = await relay.navigate({ operation: "read", url: "https://example.com/page" });
     const [box] = stub.boxes();
     const prefix = `/tmp/navvi-${box!.id.slice(0, 8)}`;
@@ -272,30 +325,61 @@ describe("a read through the box", () => {
     expect(await relay.navigate({ operation: "read", url: "https://example.com/outside" })).toEqual({ outcome: "denied", source: "https://example.com/outside", reason: "https://example.com is not a granted origin" });
     // The package was copied in, installed with the pinned browser's download, and the navvi started for the lease.
     const calls = stub.calls();
-    expect(commands(stub)).toEqual(["recipes", "up", "status", "push", "submit-exec", "wait", "push", "submit-exec", "forward"]);
-    expect([calls[3]![0], calls[3]![1], calls[3]![3]]).toEqual(["push", box!.id, prefix]);
-    expect(calls[4]!.slice(4)).toEqual(["sh", "-c", `cd ${prefix} && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm install --omit=dev --no-audit --no-fund && echo download camoufox`]);
-    expect(calls[7]!.slice(4)).toEqual(["node", `${prefix}/dist/src/mcp/pylot-guest.js`, `${prefix}.json`]);
-    expect(calls[8]).toEqual(["forward", box!.id, "3000"]);
+    expect(commands(stub)).toEqual(["recipes", "recipes", "up", "status", "push", "submit-exec", "wait", "push", "submit-exec", "forward"]);
+    expect(calls[1]).toEqual(["recipes", "--secrets", "browser-box"]);
+    expect([calls[4]![0], calls[4]![1], calls[4]![3]]).toEqual(["push", box!.id, prefix]);
+    expect(calls[5]!.slice(4)).toEqual(["sh", "-c", `cd ${prefix} && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm install --omit=dev --no-audit --no-fund && echo download camoufox`]);
+    expect(calls[8]!.slice(4)).toEqual(["node", `${prefix}/dist/src/mcp/pylot-guest.js`, `${prefix}.json`]);
+    expect(calls[9]).toEqual(["forward", box!.id, "3000"]);
     await relay.close({ by: "navvi", reason: "the test was done" });
   });
 
-  it("keeps the session's secret out of every command line and off this machine's disk", async () => {
+  it("never sends the session's secret: it is in no command line and in no file Pylot carries", async () => {
     const named = provider(stub);
-    const session = await named.host(request());
+    const session = await named.launch(request());
     await session.ready();
-    // The made-up navvi answers only to the secret it was started with, and it answered.
+    // The made-up navvi derived its secret as the guest does, answers to nothing else, and it answered.
+    const secret = stub.bearer(session.id);
+    expect(secret.length).toBeGreaterThanOrEqual(43);
     expect(stub.asked(session.id)).toEqual(["initialize", "notifications/initialized", "tools/list"]);
-    const lines = readFileSync(join(stub.dir, "calls.jsonl"), "utf8");
-    expect(lines).not.toMatch(/secret|Bearer/i);
-    // No argument is long enough to be the secret, but for ids and paths.
-    for (const word of stub.calls().flat()) expect(UUID.test(word) || word.length < 40 || word.startsWith("/") || word.startsWith("cd ")).toBe(true);
-    // The file that carried it was removed here once it was copied in.
+    // Pylot's push passes a file's contents through command lines in the box: what was pushed is as visible as an argument.
+    const [settings] = stub.pushed();
+    expect(Object.keys(JSON.parse(settings!.contents) as object).sort()).toEqual(["argv", "key", "port"]);
+    expect(stub.pushed()).toHaveLength(1);
+    for (const seen of [readFileSync(join(stub.dir, "calls.jsonl"), "utf8"), settings!.contents]) expect(seen).not.toContain(secret);
+    expect(settings!.contents).not.toMatch(/secret|Bearer/i);
+    // The settings file was removed here once it was copied in.
     const staged = stub.calls().find((call) => call[0] === "push" && call[2]!.endsWith("guest.json"))![2]!;
     expect(existsSync(staged)).toBe(false);
     await session.close({ by: "navvi", reason: "the test was done" });
     // And the copy of the package went with the session.
     expect(existsSync(resolve(staged, ".."))).toBe(false);
+  });
+
+  it("names links with its own count, so a ref from a box that is gone is not a link of the next one", async () => {
+    const named = provider(stub);
+    const relay = new Relay({ start: () => named.launch(request()) });
+    // Refused before a box is asked for, as on this machine.
+    expect(await relay.navigate({ operation: "follow", ref: "p1-l1" })).toEqual({ outcome: "denied", source: "about:blank", reason: '"p1-l1" is not a link of the page last read; read the page again and use a ref from that result' });
+    expect(await relay.navigate({ operation: "read" })).toEqual({ outcome: "denied", source: "about:blank", reason: "read needs a url" });
+    expect(stub.calls()).toEqual([]);
+
+    const first = await relay.navigate({ operation: "read", url: "https://example.com/links" });
+    const [one] = stub.boxes();
+    expect(first.links).toEqual([{ ref: "p1-l1", text: "Onward", url: `https://example.com/from-box-${one!.id}`, granted: true }]);
+    await relay.navigate({ operation: "close" });
+
+    // A new box counts its pages from one again. Its first page is this server's second.
+    const second = await relay.navigate({ operation: "read", url: "https://example.com/links" });
+    const two = stub.boxes().find((box) => box.id !== one!.id)!;
+    expect(second.links).toEqual([{ ref: "p2-l1", text: "Onward", url: `https://example.com/from-box-${two.id}`, granted: true }]);
+    // The old name is refused here; the new box, which calls its own link p1-l1, is not asked to follow it.
+    const asked = stub.asked(two.id).length;
+    expect(await relay.navigate({ operation: "follow", ref: "p1-l1" })).toMatchObject({ outcome: "denied", reason: expect.stringContaining('"p1-l1" is not a link of the page last read') });
+    expect(stub.asked(two.id)).toHaveLength(asked);
+    // The new name is followed, on the box that gave it.
+    expect(await relay.navigate({ operation: "follow", ref: "p2-l1" })).toMatchObject({ outcome: "complete", source: `https://example.com/from-box-${two.id}` });
+    await relay.close({ by: "navvi", reason: "the test was done" });
   });
 });
 
@@ -304,7 +388,7 @@ describe("a read through the box", () => {
 describe("the lease", () => {
   it("is what the session reports as its expiry, from Pylot's record of the box", async () => {
     stub.plan({ leaseSeconds: 1_500 });
-    const session = await provider(stub).host(request());
+    const session = await provider(stub).launch(request());
     expect(session.expiry).toEqual({ idleMs: null, leaseMs: 1_500_000 });
     await session.close({ by: "navvi", reason: "the test was done" });
   });
@@ -312,7 +396,7 @@ describe("the lease", () => {
   it("ends the session when it runs out: the read is blocked, the receipt is Pylot's record, and the next read starts a new box", async () => {
     let skew = 0;
     const named = provider(stub, { now: () => Date.now() + skew });
-    const relay = new Relay({ start: () => named.host(request()) });
+    const relay = new Relay({ start: () => named.launch(request()) });
     expect((await relay.navigate({ operation: "read", url: "https://example.com/" })).outcome).toBe("complete");
     const [first] = stub.boxes();
     // Forty minutes later. Pylot has stopped the box at the end of its lease, and recorded it.
@@ -339,7 +423,7 @@ describe("the lease", () => {
 describe("a box that is gone in the middle of a session", () => {
   const open = async (): Promise<{ relay: Relay; id: string }> => {
     const named = provider(stub);
-    const relay = new Relay({ start: () => named.host(request()) });
+    const relay = new Relay({ start: () => named.launch(request()) });
     expect((await relay.navigate({ operation: "read", url: "https://example.com/" })).outcome).toBe("complete");
     return { relay, id: stub.boxes()[0]!.id };
   };
@@ -389,7 +473,7 @@ describe("a box that is gone in the middle of a session", () => {
 describe("close", () => {
   it("stops the box and answers with a receipt built from Pylot's record of the stop", async () => {
     const named = provider(stub);
-    const relay = new Relay({ start: () => named.host(request()) });
+    const relay = new Relay({ start: () => named.launch(request()) });
     await relay.navigate({ operation: "read", url: "https://example.com/" });
     const closed = await relay.navigate({ operation: "close" });
     const [box] = stub.boxes();
@@ -408,23 +492,57 @@ describe("close", () => {
   });
 
   it("ends a session once: a second close answers with the first receipt", async () => {
-    const session = await provider(stub).host(request());
+    const session = await provider(stub).launch(request());
     const first = await session.close({ by: "caller", reason: "the caller asked to close" });
     expect(await session.close({ by: "navvi", reason: "the server stopped" })).toBe(first);
     expect(commands(stub).filter((command) => command === "down")).toHaveLength(1);
   });
 
   it("does not say the box stopped when Pylot did not confirm it", async () => {
-    const session = await provider(stub).host(request());
+    const session = await provider(stub).launch(request());
     stub.plan({ downFails: "Cloudflare did not confirm shutdown of this devbox" });
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
     expect(stub.box(session.id).state).toBe("ready");
     expect(receipt).toMatchObject({ endedBy: "caller", browser: "unknown" });
-    expect(receipt.reason).toBe(`the caller asked to close; pylot did not confirm that the box stopped (Cloudflare did not confirm shutdown of this devbox). Its lease ends at ${stub.box(session.id).expiresAt}`);
+    expect(receipt.reason).toBe(`the caller asked to close; pylot did not confirm that the box stopped (Cloudflare did not confirm shutdown of this devbox). Its lease ends at ${stub.box(session.id).expiresAt}; closedAt is when navvi last looked. Stop it with: ${stub.command} devbox --provider cloudflare down ${session.id}`);
+  });
+
+  it("does not say the box stopped when the stop was accepted and the box is still stopping", async () => {
+    const session = await provider(stub).launch(request());
+    stub.plan({ downLeaves: "terminating" });
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    expect(receipt).toMatchObject({ endedBy: "caller", browser: "unknown" });
+    expect(receipt.reason).toContain("pylot did not confirm that the box stopped (its state is terminating)");
+  });
+
+  it("says what Pylot's record of the stop leaves out, and gives its own time as its own", async () => {
+    const session = await provider(stub).launch(request());
+    stub.plan({ downOmits: ["stoppedAt", "endReason"] });
+    const from = Date.now();
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    // Pylot accepted this stop and records the box as terminated, with no reason and no time.
+    expect(receipt).toMatchObject({ endedBy: "caller", browser: "ended", reason: "the caller asked to close; Pylot says the box is terminated and recorded neither a reason nor a time; closedAt is when navvi read that" });
+    expect(Date.parse(receipt.closedAt)).toBeGreaterThanOrEqual(from);
+  });
+
+  it("does not take the stop for its own when Pylot recorded no reason and did not accept the stop", async () => {
+    const session = await provider(stub).launch(request());
+    stub.plan({ downOmits: ["endReason"], downFailsAfterStop: "The connection to the Worker failed (ECONNRESET)" });
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    const box = stub.box(session.id);
+    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: `the caller asked to close; Pylot recorded the stop at ${box.stoppedAt} and no reason for it`, closedAt: box.stoppedAt, browser: "ended" });
+  });
+
+  it("answers with a receipt, not a failure, when Pylot cannot be run any more", async () => {
+    const session = await provider(stub).launch(request());
+    rmSync(stub.command);
+    const receipt = await session.close({ by: "navvi", reason: "the server stopped" });
+    expect(receipt).toMatchObject({ provider: "pylot", session: session.id, endedBy: "navvi", browser: "unknown" });
+    expect(receipt.reason).toMatch(/pylot did not confirm that the box stopped \(--provider pylot drives the .* command, and it was not found on this machine\. Nothing else was tried\)\. Its lease ends at .*Stop it with: /);
   });
 
   it("says the lease ended the box when the lease, not the close, is what Pylot recorded", async () => {
-    const session = await provider(stub).host(request());
+    const session = await provider(stub).launch(request());
     stub.rewrite(session.id, { state: "terminating" });
     setTimeout(() => stub.rewrite(session.id, { state: "terminated", stoppedAt: "2027-01-02T07:40:03.000Z", endReason: "lease_expired" }), 700);
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
@@ -432,12 +550,66 @@ describe("close", () => {
   });
 
   it("does not say the box ended while Pylot is still stopping it", async () => {
-    const session = await provider(stub, { waits: { settleMs: 1_200 } }).host(request());
+    const session = await provider(stub, { waits: { settleMs: 1_200 } }).launch(request());
     // The lease is over and Pylot has not recorded the stop within the wait.
     stub.rewrite(session.id, { state: "terminating" });
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
-    expect(receipt).toMatchObject({ endedBy: "provider", reason: "the box had ended before this close: Pylot says the box is terminating and has recorded no stop yet (the caller asked to close)", browser: "unknown" });
+    expect(receipt).toMatchObject({ endedBy: "provider", browser: "unknown" });
+    expect(receipt.reason).toMatch(new RegExp(`^the caller asked to close; pylot did not confirm that the box stopped \\(Pylot was already stopping it, and had not recorded the stop \\d+ s later\\)\\. Its lease ends at ${stub.box(session.id).expiresAt.replace(".", "\\.")}; closedAt is when navvi last looked\\. Stop it with: `));
+    expect(receipt.reason).not.toContain("had ended");
     expect(commands(stub)).not.toContain("down");
+  });
+});
+
+// ------------------------------------------------------ the server stopping
+
+describe("the server stopping while a box is starting", () => {
+  const read = { operation: "read", url: "https://example.com/" } as const;
+
+  it("waits for the box Pylot is still being asked for, stops it, and asks for no other", async () => {
+    // `up` takes a second and a half; the server stops half a second in, before Pylot has answered with a box.
+    stub.plan({ upTakesMs: 1_500 });
+    const asked = request();
+    const named = provider(stub);
+    const relay = new Relay({ start: () => named.launch(asked) });
+    const reading = relay.navigate(read);
+    await new Promise((tick) => setTimeout(tick, 500));
+    expect(stub.boxes()).toEqual([]);
+    const receipt = await relay.stop({ by: "navvi", reason: "the server stopped" });
+    const [box] = stub.boxes();
+    expect(box).toMatchObject({ state: "terminated", endReason: "operator_stop" });
+    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: box!.id, endedBy: "navvi", reason: `the server stopped; Pylot recorded operator_stop at ${box!.stoppedAt}`, closedAt: box!.stoppedAt, browser: "ended" });
+    // The read that was waiting is answered with the same receipt, and nothing of the start ran after the stop.
+    const result = await reading;
+    expect(result).toMatchObject({ outcome: "blocked", reason: "the session was closed while its box was starting", receipt });
+    const after = stub.calls().length;
+    expect(await relay.navigate(read)).toEqual({ outcome: "blocked", source: "https://example.com/", reason: "the server is stopping, and no machine was asked for" });
+    await new Promise((tick) => setTimeout(tick, 1_500));
+    expect(stub.calls()).toHaveLength(after);
+    expect(stub.boxes()).toHaveLength(1);
+    expect(asked.lines.join("\n")).not.toContain("is ready");
+  });
+
+  it("does not call the box ready when the stop comes while its tool listing is on its way", async () => {
+    stub.plan({ listsAfterMs: 2_000 });
+    const asked = request();
+    const named = provider(stub);
+    const relay = new Relay({ start: () => named.launch(asked) });
+    const reading = relay.navigate(read);
+    // Wait until the listing has been asked for, then stop.
+    for (const until = Date.now() + 15_000; Date.now() < until; await new Promise((tick) => setTimeout(tick, 50))) {
+      const [box] = stub.boxes();
+      if (box !== undefined && stub.asked(box.id).includes("tools/list")) break;
+    }
+    const receipt = await relay.stop({ by: "navvi", reason: "the server stopped" });
+    expect(receipt).toMatchObject({ endedBy: "navvi", browser: "ended" });
+    expect(await reading).toMatchObject({ outcome: "blocked", receipt });
+    await new Promise((tick) => setTimeout(tick, 2_200));
+    expect(asked.lines.join("\n")).not.toContain("is ready");
+    expect(stub.boxes().map((box) => box.state)).toEqual(["terminated"]);
+    // The copy of the package is gone with the session.
+    const staged = stub.calls().find((call) => call[0] === "push")![2]!;
+    expect(existsSync(resolve(staged, ".."))).toBe(false);
   });
 });
 
@@ -449,7 +621,15 @@ describe("the capability probe on a provider that hosts navvi", () => {
     // Two boxes, each started with the probe page's origin as its whole grant, and both stopped.
     const boxes = stub.boxes();
     expect(boxes.map((box) => box.state)).toEqual(["terminated", "terminated"]);
-    for (const box of boxes) expect(stub.asked(box.id).filter((method) => method === "tools/call").length).toBeGreaterThan(0);
+    for (const box of boxes) {
+      expect(stub.argv(box.id).slice(1)).toEqual(["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", new URL(PROBE_URL).origin]);
+      expect(stub.asked(box.id).filter((method) => method === "tools/call").length).toBeGreaterThan(0);
+    }
+  });
+
+  it("does not answer over a box that was not confirmed stopped", async () => {
+    stub.plan({ downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    await expect(probeHosted(provider(stub), { browser: "chromium", account: ACCOUNT })).rejects.toThrow(/pylot: a machine the probe started was not confirmed ended \(.*Stop it with: /);
   });
 
   it("reports yes for a provider whose boxes keep what a session stored", async () => {
@@ -470,13 +650,15 @@ describe("the relay in the box", () => {
   /** A made-up `navvi mcp`: answers each request with its method, and says one thing nobody asked for. */
   const ECHO = `
     process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/message", params: {} }) + "\\n");
+    let seen = 0;
     require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
       const message = JSON.parse(line);
+      seen += 1;
       if (message.method === "exit") process.exit(3);
-      if (message.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { method: message.method, argv: process.argv.slice(1) } }) + "\\n");
+      if (message.id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { method: message.method, argv: process.argv.slice(1), seen } }) + "\\n");
     });
     process.stdin.on("end", () => process.exit(0));`;
-  const post = (port: number, body: unknown, headers: Record<string, string> = { authorization: "Bearer s3cret" }, path = "/rpc"): Promise<{ status: number; body: unknown }> =>
+  const post = (port: number, body: unknown, headers: Record<string, string>, path = "/rpc"): Promise<{ status: number; body: unknown }> =>
     new Promise((done, failed) => {
       const req = http.request({ host: "127.0.0.1", port, path, method: "POST", headers }, (res) => {
         let text = "";
@@ -487,34 +669,126 @@ describe("the relay in the box", () => {
       req.end(typeof body === "string" ? body : JSON.stringify(body));
     });
 
+  /** A guest, and the secret this side derives for it, as the provider does. */
+  const open = async (argv: string[]): Promise<{ guest: Guest; auth: Record<string, string> }> => {
+    const keys = sessionKeys();
+    const guest = await startGuest({ port: 0, key: keys.shown, argv });
+    return { guest, auth: { authorization: `Bearer ${sessionSecret(keys.privateKey, guest.key)}` } };
+  };
+
   it("puts the stdio of navvi mcp behind one port, and answers only to the session's secret", async () => {
-    const guest = await startGuest({ port: 0, secret: "s3cret", argv: ["-e", ECHO, "mcp", "--provider", "local-process"] });
+    const { guest, auth } = await open(["-e", ECHO, "mcp", "--provider", "local-process"]);
     try {
-      expect(await post(guest.port, { jsonrpc: "2.0", id: 7, method: "tools/list" })).toEqual({ status: 200, body: { jsonrpc: "2.0", id: 7, result: { method: "tools/list", argv: ["mcp", "--provider", "local-process"] } } });
+      expect(await post(guest.port, { jsonrpc: "2.0", id: 7, method: "tools/list" }, auth)).toEqual({ status: 200, body: { jsonrpc: "2.0", id: 7, result: { method: "tools/list", argv: ["mcp", "--provider", "local-process"], seen: 1 } } });
       // A notification has no answer.
-      expect(await post(guest.port, { jsonrpc: "2.0", method: "notifications/initialized" })).toEqual({ status: 202, body: {} });
-      // Without the secret, with another one, or at another path, the answer is the same and nothing reaches navvi.
-      for (const [headers, path] of [[{}, "/rpc"], [{ authorization: "Bearer other" }, "/rpc"], [{ authorization: "Bearer s3cret" }, "/"]] as Array<[Record<string, string>, string]>) {
+      expect(await post(guest.port, { jsonrpc: "2.0", method: "notifications/initialized" }, auth)).toEqual({ status: 202, body: {} });
+      // Without the secret, with another one, with the public key in its place, or at another path, the answer is the same.
+      for (const [headers, path] of [[{}, "/rpc"], [{ authorization: "Bearer other" }, "/rpc"], [{ authorization: `Bearer ${guest.key}` }, "/rpc"], [auth, "/"]] as Array<[Record<string, string>, string]>) {
         expect(await post(guest.port, { jsonrpc: "2.0", id: 8, method: "tools/call" }, headers, path)).toEqual({ status: 404, body: { error: "not found" } });
       }
-      expect((await post(guest.port, "not json")).status).toBe(400);
-      expect((await post(guest.port, [1, 2])).status).toBe(400);
+      expect((await post(guest.port, "not json", auth)).status).toBe(400);
+      expect((await post(guest.port, [1, 2], auth)).status).toBe(400);
+      // A message over 1 MiB is not passed on.
+      expect(await post(guest.port, { jsonrpc: "2.0", id: 9, method: "tools/call", params: { filler: "x".repeat(1_100_000) } }, auth)).toEqual({ status: 413, body: { error: "the message is larger than 1 MiB" } });
+      // None of what was refused reached navvi: it has seen the first request, the notification, and now this one.
+      expect(await post(guest.port, { jsonrpc: "2.0", id: 10, method: "tools/list" }, auth)).toMatchObject({ status: 200, body: { result: { seen: 3 } } });
     } finally {
       await guest.close();
     }
     expect(await guest.ended).toBe(0);
   });
 
-  it("says so when navvi mcp has ended, instead of waiting", async () => {
-    const guest = await startGuest({ port: 0, secret: "s3cret", argv: ["-e", ECHO] });
+  it("gives each session a secret of its own, which the public keys alone do not give", async () => {
+    const keys = sessionKeys();
+    const guest = await startGuest({ port: 0, key: keys.shown, argv: ["-e", ECHO] });
     try {
-      // The request that ends it gets no answer from it.
-      expect(await post(guest.port, { jsonrpc: "2.0", id: 1, method: "exit" })).toEqual({ status: 502, body: { error: "navvi mcp ended with exit code 3 before it answered" } });
-      expect(await guest.ended).toBe(3);
-      expect(await post(guest.port, { jsonrpc: "2.0", id: 2, method: "tools/list" })).toEqual({ status: 502, body: { error: "navvi mcp has ended with exit code 3" } });
+      const shown = await new Promise<string>((done, failed) => void http.get({ host: "127.0.0.1", port: guest.port, path: "/key" }, (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => done((JSON.parse(text) as { key: string }).key));
+      }).on("error", failed));
+      expect(shown).toBe(guest.key);
+      // Someone who saw both public halves and has a private half of their own derives another secret, and is refused.
+      const other = sessionKeys();
+      expect(sessionSecret(other.privateKey, shown)).not.toBe(sessionSecret(keys.privateKey, shown));
+      expect((await post(guest.port, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: `Bearer ${sessionSecret(other.privateKey, shown)}` })).status).toBe(404);
+      expect((await post(guest.port, { jsonrpc: "2.0", id: 1, method: "tools/list" }, { authorization: `Bearer ${sessionSecret(keys.privateKey, shown)}` })).status).toBe(200);
     } finally {
       await guest.close();
     }
+  });
+
+  it("says so when navvi mcp has ended, instead of waiting", async () => {
+    const { guest, auth } = await open(["-e", ECHO]);
+    try {
+      // The request that ends it gets no answer from it.
+      expect(await post(guest.port, { jsonrpc: "2.0", id: 1, method: "exit" }, auth)).toEqual({ status: 502, body: { error: "navvi mcp ended with exit code 3 before it answered" } });
+      expect(await guest.ended).toBe(3);
+      expect(await post(guest.port, { jsonrpc: "2.0", id: 2, method: "tools/list" }, auth)).toEqual({ status: 502, body: { error: "navvi mcp has ended with exit code 3" } });
+    } finally {
+      await guest.close();
+    }
+  });
+});
+
+// ------------------------------------------------------ the command, and no fallback
+
+/** `navvi mcp` with `pylot` on the stand-in, as its own process with a real MCP client on its stdio (`tests/pylot-test-server.ts`). */
+async function connectPylot(dir: Stub, spec: { origins: string[]; browser?: string }): Promise<{ client: Client; stderr: () => string }> {
+  let stderr = "";
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ["--import", "tsx", resolve(REPO, "tests/pylot-test-server.ts")],
+    cwd: REPO,
+    env: { ...(process.env as Record<string, string>), NAVVI_TEST_PYLOT: dir.command, NAVVI_TEST_PACKAGE: join(dir.dir, "package"), NAVVI_TEST_ORIGINS: JSON.stringify(spec.origins), NAVVI_TEST_BROWSER: spec.browser ?? "chromium", NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost", AGENT_BROWSER_PROXY_BYPASS: "127.0.0.1,localhost" },
+    stderr: "pipe",
+  });
+  transport.stderr?.on("data", (chunk) => (stderr += chunk));
+  const client = new Client({ name: "navvi-test", version: "0" });
+  await client.connect(transport);
+  return { client, stderr: () => stderr };
+}
+
+describe("the server, when Pylot starts no box", () => {
+  it("answers the read with a failure, and does not go to the browser on this machine", async () => {
+    stub.plan({ upFails: "concurrent devbox limit reached" });
+    // The test server also has a `local-process` that says so on stderr when it is asked for a browser.
+    const { client, stderr } = await connectPylot(stub, { origins: ["https://example.com"] });
+    try {
+      expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["navigate"]);
+      const result = await client.callTool({ name: "navigate", arguments: { operation: "read", url: "https://example.com/" } });
+      expect(result.structuredContent).toEqual({ outcome: "blocked", source: "https://example.com/", reason: expect.stringMatching(/^pylot did not start a box on cloudflare\/browser-box: concurrent devbox limit reached\. Pylot has no box under the id it had chosen \([0-9a-f-]{36}\): no box was started\. No other provider, route or recipe was tried$/) });
+      // Asked again, it asks Pylot again, and still nothing else.
+      expect((await client.callTool({ name: "navigate", arguments: { operation: "read", url: "https://example.com/" } })).structuredContent).toMatchObject({ outcome: "blocked" });
+      expect(commands(stub)).toEqual(["recipes", "recipes", "up", "status", "recipes", "recipes", "up", "status"]);
+      expect(stderr()).toContain("navvi mcp: chromium beside navvi on pylot:cloudflare/browser-box, granted https://example.com");
+      expect(stderr()).not.toContain(FALLBACK_SEEN);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("the server, with a client that gives up before the box is ready", () => {
+  it("lets the client's call time out, goes on starting the one box, and answers the next read from it", async () => {
+    // A box takes minutes to be ready for its first read, and an MCP client waits 60 s for a tool call unless it is told otherwise.
+    // Here the box takes three seconds and the client is told to wait one.
+    stub.plan({ listsAfterMs: 3_000 });
+    const { client, stderr } = await connectPylot(stub, { origins: ["https://example.com"] });
+    try {
+      const read = { name: "navigate", arguments: { operation: "read", url: "https://example.com/" } };
+      await expect(client.callTool(read, undefined, { timeout: 1_000 })).rejects.toThrow(/timed out/i);
+      // The same call with time enough is answered by the box the first one asked for.
+      const result = await client.callTool(read, undefined, { timeout: 30_000 });
+      expect(result.structuredContent).toMatchObject({ outcome: "complete", source: "https://example.com/" });
+      expect(commands(stub).filter((command) => command === "up")).toHaveLength(1);
+      expect(stderr()).toMatch(/navvi mcp: pylot: box [0-9a-f-]{36} is ready/);
+    } finally {
+      await client.close();
+    }
+    // The server's stop ended the box, though no caller closed it.
+    for (const until = Date.now() + 10_000; Date.now() < until && stub.boxes()[0]?.state !== "terminated"; ) await new Promise((tick) => setTimeout(tick, 100));
+    expect(stub.boxes().map((box) => box.state)).toEqual(["terminated"]);
   });
 });
 
@@ -532,7 +806,7 @@ describe.runIf(process.env.NAVVI_PYLOT_BROWSER === "1")("through an MCP client, 
   let outsider: Site;
   let client: Client;
   let dir: Stub;
-  let stderr = "";
+  let stderr: () => string = () => "";
   const browser = defaultBrowser(process.env);
 
   beforeAll(async () => {
@@ -546,17 +820,10 @@ describe.runIf(process.env.NAVVI_PYLOT_BROWSER === "1")("through an MCP client, 
     });
     dir = makeStub();
     dir.plan({ guest: "real" });
-    // The built files the provider checks for are not needed by the stand-in, which runs the sources; the repository's own package stands in for them.
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: ["--import", "tsx", resolve(REPO, "tests/pylot-test-server.ts")],
-      cwd: REPO,
-      env: { ...(process.env as Record<string, string>), NAVVI_TEST_PYLOT: dir.command, NAVVI_TEST_PACKAGE: join(dir.dir, "package"), NAVVI_TEST_ORIGINS: JSON.stringify([site.origin]), NAVVI_TEST_BROWSER: browser, NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost", AGENT_BROWSER_PROXY_BYPASS: "127.0.0.1,localhost" },
-      stderr: "pipe",
-    });
-    transport.stderr?.on("data", (chunk) => (stderr += chunk));
-    client = new Client({ name: "navvi-test", version: "0" });
-    await client.connect(transport);
+    // The stand-in runs the sources, so the built files the provider checks for are the stand-in package's empty ones.
+    const connected = await connectPylot(dir, { origins: [site.origin], browser });
+    client = connected.client;
+    stderr = connected.stderr;
   }, 120_000);
 
   afterAll(async () => {
@@ -591,15 +858,20 @@ describe.runIf(process.env.NAVVI_PYLOT_BROWSER === "1")("through an MCP client, 
     expect(await navigate({ operation: "read", url: `${outsider.origin}/elsewhere` })).toMatchObject({ outcome: "denied", reason: `${outsider.origin} is not a granted origin` });
     expect(await navigate({ operation: "read", url: `${site.origin}/borrows` })).toMatchObject({ outcome: "partial", refused: [outsider.origin] });
     expect(outsider.seen).toEqual([]);
-    expect(stderr).toMatch(/navvi mcp: pylot: box [0-9a-f-]{36} is ready, \d+ s after it was asked for/);
+    expect(stderr()).toMatch(/navvi mcp: pylot: box [0-9a-f-]{36} is ready, \d+ s after it was asked for/);
+    expect(stderr()).not.toContain(FALLBACK_SEEN);
   }, 120_000);
 
   it("closes with Pylot's record of the stop, and the next read starts a new box", async () => {
+    // Its own session, whatever the tests before it left.
+    expect(await navigate({ operation: "read", url: `${site.origin}/keeper` })).toMatchObject({ outcome: "complete" });
+    const before = dir.boxes();
+    const box = before.find((entry) => entry.state === "ready");
     const closed = await navigate({ operation: "close" });
-    const [box] = dir.boxes();
-    expect(closed.receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: box!.id, endedBy: "caller", reason: `the caller asked to close; Pylot recorded operator_stop at ${box!.stoppedAt}`, closedAt: box!.stoppedAt, browser: "ended" });
+    expect(dir.box(box!.id)).toMatchObject({ state: "terminated", endReason: "operator_stop" });
+    expect(closed.receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: box!.id, endedBy: "caller", reason: `the caller asked to close; Pylot recorded operator_stop at ${dir.box(box!.id).stoppedAt}`, closedAt: dir.box(box!.id).stoppedAt, browser: "ended" });
     expect(await navigate({ operation: "read", url: `${site.origin}/keeper` })).toMatchObject({ outcome: "complete", title: "The keeper" });
-    expect(dir.boxes()).toHaveLength(2);
+    expect(dir.boxes()).toHaveLength(before.length + 1);
     expect(outsider.seen).toEqual([]);
   }, 120_000);
 });

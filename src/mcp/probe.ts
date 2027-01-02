@@ -73,7 +73,7 @@ async function driven(provider: Provider, request: LaunchRequest): Promise<Probe
 
 /** A session of a provider that hosts navvi, read through its tool: the only thing such a session gives. */
 async function hosted(provider: HostedProvider, request: HostRequest): Promise<ProbeSession> {
-  const session = await provider.host(request);
+  const session = await provider.launch(request);
   try {
     const navvi = await session.ready();
     return {
@@ -81,7 +81,11 @@ async function hosted(provider: HostedProvider, request: HostRequest): Promise<P
         const result = await navvi.navigate({ operation: "read", url });
         return { text: result.text ?? "", failure: result.text === undefined ? (result.reason ?? result.outcome) : undefined };
       },
-      close: () => session.close(PROBE),
+      close: async () => {
+        // A capability is not reported over a machine that may still be running.
+        const receipt = await session.close(PROBE);
+        if (receipt.browser !== "ended") throw new ProviderError(`${provider.name}: a machine the probe started was not confirmed ended (${receipt.reason})`);
+      },
     };
   } catch (error) {
     await session.close(PROBE);
