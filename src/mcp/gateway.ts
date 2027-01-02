@@ -106,9 +106,9 @@ const BACKLOG = 511;
  */
 export const QUIET_LIMIT_TURNS = 2 * BACKLOG;
 /**
- * For each this many open connections, one more turn has to bring nothing new. A turn can end after the first 1,024
- * sockets that are ready, and the next one reads the others. Only half of that, because a connection from the browser can
- * have another one to its site, and half again to leave room for the process's own.
+ * For each this many open connections, the browser's and those to sites, one more turn has to bring nothing new. A turn
+ * can end after the first 1,024 events, and the next one goes on with the others. A connection can be two events, to read
+ * and to write, which leaves room in each turn for more than 500 of the process's own.
  */
 export const SOCKETS_PER_TURN = 250;
 /** Headers that are about the hop to this proxy, not about the request. */
@@ -126,13 +126,16 @@ export interface GatewayTimes {
   quietMs?: number;
   quietLimitMs?: number;
   quietLimitTurns?: number;
+  socketsPerTurn?: number;
 }
 
 export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, times: GatewayTimes = {}): Promise<Gateway> {
-  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS, quietLimitTurns = QUIET_LIMIT_TURNS } = times;
+  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS, quietLimitTurns = QUIET_LIMIT_TURNS, socketsPerTurn = SOCKETS_PER_TURN } = times;
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
+  /** The connections plain http requests go out on, also while Node keeps them for the next request. */
+  const plain = new Set<Duplex>();
   let current: { hosts: Set<string>; pending: Set<Promise<Verdict>> } | undefined;
   /** How many connections and requests have arrived, when the last one did, and how many requests are waiting for their decision. */
   let arrivals = 0;
@@ -218,6 +221,11 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       }
       headers.host = url.host;
       const upstream = http.request({ host: verdict.address, port: url.port || 80, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false, timeout: UPSTREAM_TIMEOUT_MS });
+      upstream.on("socket", (socket) => {
+        if (plain.has(socket)) return;
+        plain.add(socket);
+        socket.once("close", () => plain.delete(socket));
+      });
       upstream.on("response", (answer) => {
         res.writeHead(answer.statusCode ?? 502, answer.statusMessage, answer.rawHeaders);
         answer.pipe(res);
@@ -347,8 +355,12 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
         // the sockets between a timer and the next `setImmediate`; only when that brought nothing is the browser quiet.
         const before = arrivals;
         let empty = 0;
-        do await new Promise((done) => setImmediate(done));
-        while (arrivals === before && ++empty <= sockets.size / SOCKETS_PER_TURN);
+        // The most that were open at any time: a turn may close those it read and leave the others.
+        let open = 0;
+        do {
+          open = Math.max(open, sockets.size + plain.size);
+          await new Promise((done) => setImmediate(done));
+        } while (arrivals === before && ++empty <= open / socketsPerTurn);
         if (arrivals === before) return;
         if (Date.now() - called >= quietLimitMs && ++turnsPastLimit >= quietLimitTurns) return;
       }

@@ -1,23 +1,37 @@
 /**
  * Run by `standStill` in mcp.test.ts while the test's own process waits for it. Connects to a port on loopback once for
  * each URL and sends a request for it, or only connects for an empty one, and ends when the system shows all of it
- * waiting on the port's side. `client:bytes` names a connection the test opened itself, and what it has sent on it.
+ * waiting on the port's side. With the client port of a connection the test opened itself, which is descriptor 3 here, the
+ * first request is sent on that one.
  *
- *   node stand-still.mjs <port> <client:bytes or -> [url ...]
+ *   node stand-still.mjs <port> <client port or -> [url ...]
  */
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeSync } from "node:fs";
 import { connect } from "node:net";
 
-const [port, own, ...urls] = process.argv.slice(2);
+const [port, open, ...urls] = process.argv.slice(2);
 /** For each client port, how many bytes must be waiting. */
-const expected = new Map(own === "-" ? [] : [own.split(":").map(Number)]);
+const expected = new Map();
+const requestFor = (url) => (url === "" ? "" : `GET ${url} HTTP/1.1\r\nHost: ${new URL(url).host}\r\n\r\n`);
+
+if (open !== "-") {
+  const request = Buffer.from(requestFor(urls.shift()));
+  for (let sent = 0; sent < request.length; ) {
+    try {
+      sent += writeSync(3, request, sent);
+    } catch (error) {
+      if (error.code !== "EAGAIN") throw error;
+    }
+  }
+  expected.set(Number(open), request.length);
+}
 
 await Promise.all(
   urls.map(async (url) => {
     const socket = connect(Number(port), "127.0.0.1");
     await new Promise((done, failed) => socket.once("connect", done).once("error", failed));
-    const request = url === "" ? "" : `GET ${url} HTTP/1.1\r\nHost: ${new URL(url).host}\r\n\r\n`;
+    const request = requestFor(url);
     if (request !== "") await new Promise((done) => socket.write(request, done));
     expected.set(socket.localPort, Buffer.byteLength(request));
   }),

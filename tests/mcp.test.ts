@@ -112,12 +112,15 @@ function tunnel(gateway: Gateway, endpoint: string, path = "/tides"): Promise<{ 
 
 /**
  * Holds this process, the gateway's own, still while another one connects to the gateway's port, once for each URL, and
- * sends its request; for an empty URL it only connects. It ends when the system shows all of that waiting on the port,
- * with what the test has sent on a connection of its own. Nothing runs here until then, so all of it is unread.
+ * sends its request; for an empty URL it only connects. With `open`, a connection of the test's own, it sends the first
+ * request on that one. It ends when the system shows all of it waiting on the port. Nothing runs here until then, so all
+ * of it is unread.
  */
-function standStill(gateway: Gateway, urls: string[], own?: { client: number; bytes: number }): void {
-  const args = [resolve(REPO, "tests/stand-still.mjs"), new URL(gateway.url).port, own === undefined ? "-" : `${own.client}:${own.bytes}`, ...urls];
-  execFileSync(process.execPath, args, { timeout: 30_000 });
+function standStill(gateway: Gateway, urls: string[], open?: net.Socket): void {
+  const args = [resolve(REPO, "tests/stand-still.mjs"), new URL(gateway.url).port, String(open?.localPort ?? "-"), ...urls];
+  // The other process writes to the connection itself, as its descriptor 3: this one could not finish a write while it waits.
+  const descriptor = (open as unknown as { _handle: { fd: number } } | undefined)?._handle.fd;
+  execFileSync(process.execPath, args, { timeout: 30_000, stdio: ["ignore", "ignore", "inherit", ...(descriptor === undefined ? [] : [descriptor])] });
 }
 
 /** Lets the event loop go round: sockets are read, and what waits for that goes on. No time passes on a test's clock. */
@@ -396,10 +399,7 @@ describe("the gateway", () => {
 
     it("reads a request that was waiting on a connection opened before", async () => {
       const { stood, order, quiet, urls } = await still();
-      const socket = await accepted(stood);
-      const request = `GET ${urls[0]} HTTP/1.1\r\nHost: one.example\r\n\r\n`;
-      socket.write(request);
-      standStill(stood, [], { client: socket.localPort!, bytes: Buffer.byteLength(request) });
+      standStill(stood, urls.slice(0, 1), await accepted(stood));
       vi.advanceTimersByTime(200);
       await turns();
       expect(order).toEqual(["one"]);
@@ -445,24 +445,43 @@ describe("the gateway", () => {
     });
 
     it("looks once more for every so many open connections, because one turn may not read them all", async () => {
-      const { stood, order, quiet } = await still();
-      // One after the other, so the queue of the port never fills; the last is accepted after them, so they are accepted too.
-      for (let open = 1; open < SOCKETS_PER_TURN; open += 1) {
-        const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
-        onTestFinished(() => void socket.destroy());
-        await new Promise((done, failed) => socket.once("connect", done).once("error", failed));
+      testClock();
+      let reached: () => void = () => undefined;
+      // A site that never answers: each request keeps two connections open, the browser's and the one to the site.
+      const silent = await listen(() => reached());
+      const busy = await startGateway(parseGrant([silent.origin], ["127.0.0.1"]), undefined, { quietMs: 200, quietLimitMs: 1_000, socketsPerTurn: 10 });
+      const proxy = new URL(busy.url);
+      const asked: http.ClientRequest[] = [];
+      onTestFinished(async () => {
+        for (const request of asked) request.destroy();
+        await busy.close();
+        await silent.close();
+      });
+      for (let count = 0; count < 20; count += 1) {
+        const arrived = new Promise<void>((done) => (reached = done));
+        const request = http.get({ host: proxy.hostname, port: proxy.port, path: `${silent.origin}/`, agent: false });
+        request.on("error", () => undefined);
+        asked.push(request);
+        await arrived;
       }
-      await accepted(stood);
+      await outOfCallback();
       let looked = 0;
+      let quiet = false;
       const look = () => {
-        if (order.length > 0) return;
+        if (quiet) return;
         looked += 1;
         setImmediate(look);
       };
+      const said = busy.quiet().then(() => (quiet = true));
+      // The browser's connections close as the gateway looks: what was open when it began still counts.
+      for (const request of asked) request.destroy();
       vi.advanceTimersByTime(200);
       setImmediate(look);
-      await quiet;
-      expect(looked).toBe(2);
+      await said;
+      // Forty connections: once, and once more for every ten.
+      expect(looked).toBe(5);
+      // What it has when nothing is set: a turn has room for two events of each.
+      expect(2 * SOCKETS_PER_TURN).toBeLessThan(1_024 / 2);
     });
   });
 });
