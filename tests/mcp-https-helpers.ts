@@ -103,6 +103,9 @@ function answer(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, page("Fetch", `${text}<script>fetch("${to}/data", { mode: "no-cors" }).catch(() => {});</script>`));
     case "/socket":
       return send(200, page("Socket", `${text}<script>try { new WebSocket("${to.replace(/^http/, "ws")}/socket"); } catch {}</script>`));
+    case "/leave":
+      // Sends the tab away and then adds a frame, whose document is asked for last and answers 200.
+      return send(200, page("Leave", `${text}<script>location.href = "${to}/landed"; const frame = document.createElement("iframe"); frame.src = "/gate"; document.body.append(frame);</script>`));
     case "/refresh":
       return send(200, page("Refresh", text).replace("<head>", `<head><meta http-equiv="refresh" content="0; url=${to}/landed">`));
     default:
@@ -164,8 +167,11 @@ export async function countingSite(certificate: Certificate): Promise<CountingSi
 
 // ---------------------------------------------------- a machine that trusts
 
-/** Makes this machine trust an authority the way its owner would. Resolves with the environment to start navvi in and a way to undo it. */
-export type TrustRoute = (authority: Authority) => Promise<{ env: Record<string, string>; undo: () => Promise<void> }>;
+/**
+ * Makes this machine trust an authority the way its owner would, and resolves with the environment to start navvi in.
+ * `undoes` takes the way back of each change before the change is made, so one that fails half way is undone too.
+ */
+export type TrustRoute = (authority: Authority, undoes: (undo: () => Promise<unknown>) => void) => Promise<Record<string, string>>;
 
 /** Set where the machine is the test's to change, as a CI runner is: the system keychain is written to with `sudo`, and Camoufox's own folder. */
 const MAY_CHANGE_MACHINE = process.env.NAVVI_TEST_MACHINE_TRUST === "1";
@@ -185,44 +191,49 @@ function has(command: string, args: string[]): boolean {
  */
 const security = (...args: string[]) => run("sudo", ["-n", "perl", "-e", "alarm 30; exec @ARGV", "security", ...args]);
 
-/** macOS: the system keychain, where a device manager puts a company's authority. Both browsers are asked about the same one. */
-const keychain: TrustRoute = async (authority) => {
+/**
+ * macOS: the system keychain, where a device manager puts a company's authority. Both browsers ask it, and it is
+ * changed once for both: a CI runner lets root add trust once, and from then on waits for a person.
+ */
+const keychain: TrustRoute = async (authority, undoes) => {
   const store = "/Library/Keychains/System.keychain";
+  undoes(() =>
+    security("remove-trusted-cert", "-d", authority.file).catch(() => {
+      console.warn(`macOS did not let this test take back its trust setting for "${authority.name}". The certificate is out of the keychain and its key is deleted.`);
+    }),
+  );
+  // Undone first: with the certificate gone from the keychain the setting above has nothing to apply to.
+  undoes(async () => {
+    const there = await security("find-certificate", "-c", authority.name, store).then(() => true, () => false);
+    if (there) await security("delete-certificate", "-c", authority.name, store);
+  });
   await security("add-trusted-cert", "-d", "-r", "trustRoot", "-k", store, authority.file);
-  return {
-    env: {},
-    undo: async () => {
-      // The trust first: without the certificate there is nothing left to name it by.
-      await security("remove-trusted-cert", "-d", authority.file);
-      await security("delete-certificate", "-c", authority.name, store);
-    },
-  };
+  return {};
 };
 
 /** Linux, Chromium: the NSS database in the user's home, which is where Chromium looks. The home is the test's own, so the real one is not touched. */
-const nssDatabase: TrustRoute = async (authority) => {
+const nssDatabase: TrustRoute = async (authority, undoes) => {
   const home = await mkdtemp(join(tmpdir(), "navvi-home-"));
+  undoes(() => rm(home, { recursive: true, force: true, maxRetries: 3 }));
   const database = join(home, ".pki", "nssdb");
   await mkdir(database, { recursive: true });
   await run("certutil", ["-d", `sql:${database}`, "-N", "--empty-password"]);
   await run("certutil", ["-d", `sql:${database}`, "-A", "-t", "C,,", "-n", authority.name, "-i", authority.file]);
-  return {
-    env: { HOME: home, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? join(homedir(), ".cache", "ms-playwright") },
-    undo: () => rm(home, { recursive: true, force: true, maxRetries: 3 }),
-  };
+  return { HOME: home, PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH ?? join(homedir(), ".cache", "ms-playwright") };
 };
 
 /**
  * Linux, Camoufox: the policy file in the folder Camoufox was downloaded to. Camoufox reads no certificate store of
  * a Linux machine, neither Chromium's nor the system's, and no policy in `/etc`; this is the one way to add an authority.
  */
-const camoufoxPolicy: TrustRoute = async (authority) => {
+const camoufoxPolicy: TrustRoute = async (authority, undoes) => {
   const { camoufoxPath } = await import("camoufox-js/dist/pkgman.js");
   const folder = join(String(camoufoxPath(false)), "distribution");
   if (existsSync(folder)) throw new Error(`${folder} is already there, and this test does not replace it`);
+  undoes(() => rm(folder, { recursive: true, force: true }));
   await mkdir(folder);
   await writeFile(join(folder, "policies.json"), JSON.stringify({ policies: { Certificates: { Install: [authority.file] } } }));
-  return { env: {}, undo: () => rm(folder, { recursive: true, force: true }) };
+  return {};
 };
 
 /** How this machine can be made to trust the test's authority for this browser; undefined when it cannot, and the tests that need it are skipped. */
