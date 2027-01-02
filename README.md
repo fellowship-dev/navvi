@@ -233,7 +233,7 @@ nothing is read:
 | `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
 | `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
 | `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. With no session open there is nothing to end and no receipt. The next `read` starts a new one. |
-| `more` | | The next part of the text of the page last read, when `textLeft` in the last result says there is some. It comes from what was read, up to 400,000 characters, so the site is not asked again and the page cannot change between parts. Links, `page` and `refused` came with the first part, and its refs still work. |
+| `more` | | The next part of the text of the page last read, when `textLeft` in the last result says there is some. It comes from what was read, up to 400,000 characters (UTF-16 units, as JavaScript counts), so the site is not asked again and the page cannot change between parts. Links, `page` and `refused` came with the first part, and its refs still work. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each

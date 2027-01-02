@@ -1211,6 +1211,13 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(endless).toMatchObject({ outcome: "partial", textLeft: 380_000, reason: expect.stringContaining("the text was cut at 400000 characters") });
   }, 60_000);
 
+  it("keeps the text of a page whose addresses are too long to pass on", async () => {
+    const page = await read(`${site.origin}/long-addresses`);
+    expect(page).toMatchObject({ outcome: "partial", title: "Long addresses", reason: "the links were left out, because their addresses are too long", links: [] });
+    expect(page.text).toContain("The text is short.");
+    expect(page.page).toBeUndefined();
+  }, 60_000);
+
   it("keeps every character of a long text that is not in English", async () => {
     let page = await read(`${site.origin}/tide-in-japanese`);
     const parts = [page.text!];

@@ -8,7 +8,7 @@ const inputSchema = z
   .object({
     operation: z.enum(OPERATIONS).describe("read: open a URL and return the page. follow: open a link of the page last read, by its ref from the result that read it. more: the next part of the text of the page last read. close: end the browser session."),
     url: z.string().max(2_000).optional().describe("For read: an http or https address inside a granted origin."),
-    ref: z.string().max(40).optional().describe("For follow: the ref of a link in the last result, such as p1-l3."),
+    ref: z.string().max(40).optional().describe("For follow: the ref of a link in the result that read the page, such as p1-l3."),
   })
   .strict();
 
