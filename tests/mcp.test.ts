@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Page } from "playwright";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { robotsHeaderIn } from "../src/mcp/agent-browser.js";
@@ -111,6 +111,9 @@ function tunnel(gateway: Gateway, endpoint: string, path = "/tides"): Promise<{ 
 
 describe("the gateway", () => {
   let gateway: Gateway;
+  /** The gateway's clock is the test's: its waits pass when the test says so, and no faster or slower on a busy machine. Sockets stay real. */
+  const testClock = () => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  afterEach(() => void vi.useRealTimers());
   beforeAll(async () => {
     outsider = await listen((_req, res) => res.end("outside"));
     site = await listen(pages);
@@ -254,53 +257,72 @@ describe("the gateway", () => {
   });
 
   it("is quiet when nothing new has arrived for a while, and at its limit when a page never stops asking", async () => {
+    testClock();
     const quick = await startGateway(parseGrant([site.origin], ["127.0.0.1"]), undefined, { quietMs: 200, quietLimitMs: 1_000 });
-    const elapsed = async (): Promise<number> => {
+    onTestFinished(() => quick.close());
+    const before = site.seen.length;
+    /** How long the gateway takes to say it is quiet, when the browser asks at the named times after the call. */
+    const quietAfter = async (asksAt: (ms: number) => boolean): Promise<number | undefined> => {
       const started = Date.now();
-      await quick.quiet();
-      return Date.now() - started;
+      let took: number | undefined;
+      void quick.quiet().then(() => (took = Date.now() - started));
+      for (let ms = 10; ms <= 2_000; ms += 10) {
+        await vi.advanceTimersByTimeAsync(10);
+        if (took !== undefined) return took;
+        // Answered before the clock goes on, so no request is left on its way when the test ends.
+        if (asksAt(ms)) expect((await viaGateway(quick, `${site.origin}/tides`)).status).toBe(200);
+      }
+      return undefined;
     };
     // Nothing has arrived: the moment comes as soon as it can, counted from the call.
-    const idle = await elapsed();
-    expect(idle).toBeGreaterThanOrEqual(180);
-    expect(idle).toBeLessThan(600);
+    expect(await quietAfter(() => false)).toBe(200);
     // A request that arrives during the wait moves the moment.
-    const late = settle(100).then(() => viaGateway(quick, `${site.origin}/tides`));
-    const moved = await elapsed();
-    expect(moved).toBeGreaterThanOrEqual(280);
-    expect(moved).toBeLessThan(900);
-    await late;
+    expect(await quietAfter((ms) => ms === 100)).toBe(300);
     // A page that keeps asking holds its read no longer than the limit.
-    const asking = setInterval(() => void viaGateway(quick, `${site.origin}/tides`).catch(() => undefined), 50);
-    const held = await elapsed();
-    clearInterval(asking);
-    expect(held).toBeGreaterThanOrEqual(950);
-    expect(held).toBeLessThan(1_600);
+    expect(await quietAfter((ms) => ms % 50 === 0)).toBe(1_000);
     expect([QUIET_MS, QUIET_LIMIT_MS]).toEqual([500, 3_000]);
     await quick.close();
+    // The one request, and the nineteen of the page that kept asking.
+    expect(site.seen.length).toBe(before + 20);
   });
 
   it("is not quiet while a request waits for its decision", async () => {
+    testClock();
     const port = new URL(site.origin).port;
     const named = `http://harbour.example:${port}`;
     const before = site.seen.length;
-    // The name takes 400 ms to resolve, to loopback, which was not allowed: the request is refused when it has.
+    let arrived: () => void = () => undefined;
+    const lookupStarted = new Promise<void>((done) => (arrived = done));
+    // The name resolves when the test says so, to loopback, which was not allowed: the request is refused when it has.
+    let resolveName: () => void = () => undefined;
     const slow = await startGateway(
       parseGrant([named]),
-      async () => {
-        await settle(400);
-        return ["127.0.0.1"];
+      () => {
+        arrived();
+        return new Promise((done) => (resolveName = () => done(["127.0.0.1"])));
       },
       { quietMs: 100, quietLimitMs: 2_000 },
     );
     const undecided = viaGateway(slow, `${named}/tides`);
+    // Also when the test fails, at any point: closing the gateway ends the request, and nothing is left for the next test.
+    onTestFinished(async () => {
+      resolveName();
+      await slow.close();
+      await undecided.catch(() => undefined);
+    });
+    // A request that fails before its name is looked up fails the test here.
+    await Promise.race([lookupStarted, undecided]);
     // Longer than the quiet time after the request arrived, and it is still undecided.
-    await settle(200);
-    const started = Date.now();
-    await slow.quiet();
-    // The decision comes 200 ms after this call. Counting arrivals alone, the moment would have come after 100.
-    expect(Date.now() - started).toBeGreaterThanOrEqual(170);
+    await vi.advanceTimersByTimeAsync(200);
+    let quiet = false;
+    void slow.quiet().then(() => (quiet = true));
+    // Counting arrivals alone, the moment would have come after 100.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(quiet).toBe(false);
+    resolveName();
     expect((await undecided).status).toBe(403);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(quiet).toBe(true);
     await slow.close();
     expect(site.seen.length).toBe(before);
   });
