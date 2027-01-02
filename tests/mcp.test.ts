@@ -1225,6 +1225,9 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
           return send(200, text("Reloads loaded", time === 1 ? "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>" : ""), time === 1 ? undefined : "second");
         case "/reloads-loaded-broken":
           return time === 1 ? send(200, text("Well", "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>")) : send(503, text("Busy"));
+        case "/moves-on-late":
+          // After the text was taken, like "/reloads-late".
+          return send(200, text("Moves on", "<script>addEventListener('load', () => setTimeout(() => { location.href = '/broken'; }, 3500))</script>"));
         case "/renames":
           return send(200, text("Renames", "<script>history.replaceState({}, '', location.href)</script>"), "noarchive");
         case "/reloads-late":
@@ -1274,6 +1277,7 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
     const driver = drivePage(page, { gatewayUrl: gateway.url, quiet: gateway.quiet, granted: () => true, loopbackCanaryUrl: "", headed: false }, { browser: "camoufox", close: async () => "ended" });
     const navigator = new Navigator({ grant: parseGrant([server.origin], ["127.0.0.1"]), start: async () => fakeSession(driver) });
     return {
+      page,
       reports,
       navigator,
       async read(path: string): Promise<NavigateResult> {
@@ -1355,6 +1359,22 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
     const { read, reports } = await tab(() => undefined, (held) => held.release(0, 1));
     reports.holdDocuments(1);
     expectUnknown(await read("/reloads-loaded-broken"), "Busy");
+  });
+
+  it.concurrent("does not join a page's text to the document still reported as shown, also when both have the same status", async () => {
+    const { read, reports } = await tab(() => undefined, (held) => held.release(0, 1));
+    reports.holdDocuments(1);
+    expectUnknown(await read("/reloads-loaded?same"), "Reloads loaded");
+    expect(asked["GET /reloads-loaded?same"]).toBe(2);
+  });
+
+  it.concurrent("is not complete when the tab shows another page by the time the request is reported", async () => {
+    const { page, read, reports } = await tab(() => undefined);
+    page.on("framenavigated", () => {
+      if (page.url().endsWith("/broken")) reports.release(0, 1);
+    });
+    expectUnknown(await read("/moves-on-late"), "Moves on");
+    expect(page.url()).toBe(`${server.origin}/broken`);
   });
 
   it.concurrent("takes no answer from the read before", async () => {

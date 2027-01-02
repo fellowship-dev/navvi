@@ -92,28 +92,45 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
 const answerOf = (response: Response | null): Opened["response"] => (response === null ? null : { url: response.url(), status: response.status(), robots: response.headers()["x-robots-tag"] });
 
 /**
- * The id the browser gave the navigation that made the document the tab shows, and the one a request was made for.
- * A document and the requests for it, redirects included, have one id, and no other document has it. Playwright keeps
- * both and its public interface gives neither, so they are read from inside it: it runs in this process, and its
- * version is pinned. Undefined when they are not where 1.60.0 has them; then nothing is concluded from them.
+ * What only Playwright's inside tells. The browser gives each navigation an id: the document it ends in and the requests
+ * made for it, redirects included, have it, and nothing else does. And each document has a script context of its own,
+ * which Firefox makes before it reports the document as shown. Playwright keeps all of it and its public interface gives
+ * none, so it is read from inside: Playwright runs in this process, and its version is pinned to 1.60.0.
  */
+interface FrameInside {
+  on(name: "internalnavigation", listener: (event: { newDocument?: { documentId?: unknown }; error?: unknown }) => void): void;
+  _existingMainContext(): object | null;
+}
 const inside = (object: Page | Request): unknown => (object as unknown as { _connection?: { toImpl?: (object: unknown) => unknown } })._connection?.toImpl?.(object);
-const idOf = (read: () => unknown): string | undefined => {
-  try {
-    const id = read();
-    return typeof id === "string" && id !== "" ? id : undefined;
-  } catch {
-    return undefined;
-  }
-};
-const shownDocument = (page: Page): string | undefined => idOf(() => (inside(page) as { mainFrame(): { _currentDocument: { documentId?: unknown } } }).mainFrame()._currentDocument.documentId);
-const requestedDocument = (request: Request): string | undefined => idOf(() => (inside(request) as { _documentId?: unknown })._documentId);
+
+/** The id of the navigation a request was made for; undefined when Playwright does not keep it where 1.60.0 does. */
+function requestedDocument(request: Request): unknown {
+  return (inside(request) as { _documentId?: unknown } | undefined)?._documentId;
+}
 
 /**
- * `READ_PAGE`, and the status the document it ran in says it was answered with. One evaluation, so both are of one
- * document. That status is the page's word: it can rule an answer out, and is never the answer.
+ * A question to ask at any moment: the id of the document the tab shows, when a script sent now runs in that very
+ * document. Undefined when the browser has begun the next document and not reported it yet, when the context is made
+ * after the report (Chromium), and when Playwright does not keep these where 1.60.0 does. Then nothing is concluded.
  */
-const READ_PAGE_AND_STATUS = `[${READ_PAGE}, performance.getEntriesByType("navigation")[0]?.responseStatus]`;
+function shownDocumentOf(page: Page): () => string | undefined {
+  let reported: { id: string; context: object } | undefined;
+  let context: () => object | null = () => null;
+  try {
+    const frame = (inside(page) as { mainFrame(): FrameInside }).mainFrame();
+    context = () => frame._existingMainContext?.() ?? null;
+    frame.on("internalnavigation", (event) => {
+      // Without a document only the address changed; with an error the document before is still shown.
+      if (event.newDocument === undefined || event.error !== undefined) return;
+      const id = event.newDocument.documentId;
+      const own = context();
+      reported = typeof id === "string" && id !== "" && own !== null ? { id, context: own } : undefined;
+    });
+  } catch {
+    // Not where it was: no document is ever named.
+  }
+  return () => (reported !== undefined && context() === reported.context ? reported.id : undefined);
+}
 
 /** Resolves with null when the work fails or takes longer than the limit. */
 async function within<T>(work: Promise<T>, limitMs: number): Promise<T | null> {
@@ -152,6 +169,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
   let lastDocument: string | undefined;
   /** The documents the tab itself was sent to during the current attempt, redirects included. */
   const documents: string[] = [];
+  const shownDocument = shownDocumentOf(page);
   /** The requests for them, in the same order. */
   const documentRequests: Request[] = [];
   /** The request with which the page sent the tab on, after the one that opened it: a refresh, a script, a form. */
@@ -255,11 +273,9 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
    * The answer to the document with this id, for when Playwright gave none. The browser can show a document before it
    * reports the request for it; Playwright then no longer joins the two, and the request is reported a moment later.
    * Only a request with the document's own id counts. A redirect on the way has that id too: it is never the answer,
-   * and neither is a request that broke off. The browser starts a document before it reports it, so the text can
-   * already be the next one's: the answer must have the status the document that was read says it has. Null otherwise,
-   * and when no answer comes in time.
+   * and neither is a request that broke off. Null when no answer comes in time, or the tab shows something else by then.
    */
-  async function lateAnswer(id: string, ownStatus: unknown): Promise<Opened["response"]> {
+  async function lateAnswer(id: string): Promise<Opened["response"]> {
     const limit = Date.now() + CAPTURE_TIMEOUT_MS;
     while (Date.now() < limit) {
       const request = documentRequests.filter((one) => requestedDocument(one) === id).at(-1);
@@ -267,7 +283,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
         if (request.failure() !== null) return null;
         const response = await within(request.response(), limit - Date.now());
         const redirects = response !== null && response.status() >= 300 && response.status() <= 399;
-        if (response !== null && !redirects && (await within(response.finished().then(() => true), ARRIVAL_POLL_MS)) === true) return response.status() === ownStatus ? answerOf(response) : null;
+        if (response !== null && !redirects && (await within(response.finished().then(() => true), ARRIVAL_POLL_MS)) === true) return shownDocument() === id ? answerOf(response) : null;
       }
       await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
     }
@@ -295,7 +311,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     /** The document the tab showed before it was asked to open the page. */
     let before: string | undefined;
     const opened = await openWithRetry(async () => {
-      before = shownDocument(page);
+      before = shownDocument();
       documents.length = 0;
       documentRequests.length = 0;
       sentOn = undefined;
@@ -314,7 +330,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
     let sentOnAnswer: Opened["response"] = null;
     /** The document the text was taken from, when Playwright gave no response for the page that was asked for. */
-    let unanswered: { id: string; ownStatus: unknown } | undefined;
+    let unanswered: string | undefined;
     /** When the page the tab was sent to must have loaded; set when the read first waits for it. */
     let deadline: number | undefined;
     for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
@@ -352,22 +368,19 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       let timer: NodeJS.Timeout | undefined;
       try {
         // One evaluation gives the address, the title, the text and the links, so they are of one document.
-        const shownBefore = shownDocument(page);
-        const noResponse = opened.response === null && taking === undefined;
-        const answer = page.evaluate<unknown>(noResponse ? READ_PAGE_AND_STATUS : READ_PAGE);
+        const shownBefore = shownDocument();
+        const answer = page.evaluate(READ_PAGE);
         answer.catch(() => undefined);
         const late = new Promise<never>((_, expired) => {
           timer = setTimeout(() => expired(new Error("the tab was between two documents and showed neither")), CAPTURE_TIMEOUT_MS);
         });
-        const said = await Promise.race([answer, late]);
-        const [pageSaid, ownStatus] = noResponse && Array.isArray(said) ? (said as unknown[]) : [said];
-        const taken = parsePageContent(pageSaid);
+        const taken = parsePageContent(await Promise.race([answer, late]));
         // The page sent the tab on while the text was taken: the text is the old page's, so it is taken again.
         if (sentOn !== taking || (sentOn !== undefined && !arrived())) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
         content = taken;
         // The same document before and after the question, so the text is its text. Had the tab shown it already before
         // the read, only the address changed inside it, and no request is to come.
-        if (noResponse && shownBefore !== undefined && shownBefore !== before && shownDocument(page) === shownBefore) unanswered = { id: shownBefore, ownStatus };
+        if (opened.response === null && taking === undefined && shownBefore !== before && shownDocument() === shownBefore) unanswered = shownBefore;
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.
         failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
@@ -378,7 +391,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     // Nothing was read: the result is about the last address the tab was sent to.
     if (content === undefined) return failed(failure);
     const shown = originOf(content.url) !== null ? content.url : page.url();
-    const late = unanswered === undefined ? null : await lateAnswer(unanswered.id, unanswered.ownStatus);
+    const late = unanswered === undefined ? null : await lateAnswer(unanswered);
     // The status is the one of the document that was read: the response is for its address, and the tab was
     // sent there once. A page that loaded itself again has a second document at that address; its status is not known.
     const loads = documents.filter((document) => withoutFragment(document) === withoutFragment(shown)).length;
