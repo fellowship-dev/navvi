@@ -93,6 +93,11 @@ versions in both download commands: without one, `npx` takes the newest release,
 and navvi does not look for the browser build that release downloads. When the
 browser is missing, navvi's error is one line that names the pinned download command.
 
+Two warnings are expected. npm 12 says it blocked the install scripts of navvi and
+agent-browser: leave them blocked, because navvi's only downloads Camoufox, which
+the second line above does. Playwright says to install your project's dependencies
+first: there is no project here, and the download goes on.
+
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
 
@@ -224,6 +229,20 @@ In an MCP client's configuration:
 }
 ```
 
+For Chromium, download it as in [Install](#install) and add `"--browser", "chromium"`
+to `args`. For a site on your own machine, name its host as well. This opens
+port 3000 and no other port of that host:
+
+```json
+"args": ["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", "http://127.0.0.1:3000", "--allow-private-host", "127.0.0.1"]
+```
+
+If the client cannot find `navvi`, give `command` the full path that
+`command -v navvi` prints in your shell. A server that started has written one
+line to stderr, such as `navvi mcp: camoufox from local-process, granted https://example.com`.
+The browser starts with the first `read`, so that one takes some seconds longer
+than the next.
+
 **The tool.** `navigate` takes an `operation` and nothing that can carry code.
 A field it does not have, such as `script` or `selector`, is an input error and
 nothing is read:
@@ -231,7 +250,7 @@ nothing is read:
 | `operation` | Input | Result |
 |---|---|---|
 | `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
-| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
+| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. When a link or an address is refused because it is outside the grant, the page before it is still the page last read, and its refs still work. |
 | `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. With no session open there is nothing to end and no receipt. The next `read` starts a new one. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
@@ -251,7 +270,8 @@ start and when it refuses to.
 `https://example.com` does not cover `http://example.com`,
 `https://www.example.com` or `https://example.com:8443`. Repeat the flag for
 more origins. There is no pattern and no default: without an origin the server
-does not start. A local or private origin also needs
+does not start. The grant is fixed while the server runs: to change it, change
+the flags and restart the server. A local or private origin also needs
 `--allow-private-host <host>`, for example
 `--allow-origin http://127.0.0.1:3000 --allow-private-host 127.0.0.1`.
 
