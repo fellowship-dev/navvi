@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromiumExecutablePath } from "../browser/launch.js";
 import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
@@ -18,16 +18,18 @@ import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
  * with the gateway as its proxy and turns its JSON into a `PageCapture`.
  *
  * It uses six agent-browser commands and no other: `open`, `get`,
- * `network requests`, `console`, `eval` and `close`. `eval` is sent one script,
- * the fixed one in `page.ts`, because agent-browser's own `get text` answers
+ * `network requests`, `console`, `eval` and `close`. `eval` is sent the
+ * fixed script in `page.ts`, because agent-browser's own `get text` answers
  * with hidden text when a page shows none, and its snapshot gives links in no
- * fixed order. A second fixed script, `NOTE_SOCKETS`, is registered for every
+ * fixed order; on Chromium's own error page it is sent `ERROR_CODE` instead. A
+ * third fixed script, `NOTE_SOCKETS`, is registered for every
  * document, because agent-browser does not list a WebSocket among a page's
  * requests. Nothing a tool caller writes becomes a script or a selector.
  *
  * agent-browser runs with its own empty home directory and a cleaned
  * environment, so a configuration file or a `NO_PROXY` variable on this
- * machine cannot add a route around the gateway.
+ * machine cannot add a route around the gateway. On Linux one thing of the real
+ * home is copied into it: the certificate store, see `copyCertificateStore`.
  */
 
 /** Chromium sends loopback requests direct unless its proxy bypass list says otherwise. */
@@ -52,6 +54,37 @@ const CHROMIUM_ARGS = [
   "--no-first-run",
 ];
 
+/**
+ * Where Chromium on Linux looks, under its home, for the certificate
+ * authorities this machine's user added. On macOS it asks the keychain,
+ * whatever the home is.
+ */
+const CERTIFICATE_STORE = join(".pki", "nssdb");
+/** The certificates, and which of them are trusted. The private keys (`key4.db`) and the list of modules, a smart card's for one (`pkcs11.txt`), stay where they are. */
+const CERTIFICATE_FILE = "cert9.db";
+
+/**
+ * Copies the certificates of the user's store into the private home. Without
+ * them a page the user's own Chromium opens would be refused here. A copy, so
+ * nothing the browser does reaches the user's store; without the keys and the
+ * modules, so a client certificate of the user's is not there to be used. A
+ * store that is missing or cannot be read leaves the browser with the
+ * authorities it ships.
+ */
+async function copyCertificateStore(home: string): Promise<void> {
+  if (process.platform !== "linux") return;
+  const from = join(homedir(), CERTIFICATE_STORE, CERTIFICATE_FILE);
+  const to = join(home, CERTIFICATE_STORE);
+  try {
+    // Anything but a file, a pipe for one, could hold the start.
+    if (!(await stat(from)).isFile()) return;
+    await mkdir(to, { recursive: true, mode: 0o700 });
+    await copyFile(from, join(to, CERTIFICATE_FILE));
+  } catch {
+    await rm(to, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 const COMMAND_TIMEOUT_MS = 60_000;
 /** The statuses a browser follows to another address. */
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
@@ -60,6 +93,11 @@ export const IDLE_TIMEOUT_MS = 5 * 60_000;
 const IDLE_TIMEOUT = `${IDLE_TIMEOUT_MS / 60_000}m`;
 /** Where Chromium is when a navigation got no page to show. */
 const ERROR_PAGE = "chrome-error:";
+/**
+ * What Chromium's error page is about, as it names it itself: `net::ERR_CERT_AUTHORITY_INVALID`. No site writes that
+ * page. Any other document, should the tab show one by the time this runs, gives nothing.
+ */
+const ERROR_CODE = `location.href.startsWith("${ERROR_PAGE}") ? String(globalThis.loadTimeDataRaw?.errorCode ?? "") : ""`;
 
 /**
  * agent-browser reports a page's requests and leaves its WebSockets out. This
@@ -116,7 +154,13 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
   // temporary directory alone takes half of them. The home is this server's own, so a short fixed name is unique.
   const home = await mkdtemp(join(tmpdir(), "nv-"));
   const socketsScript = join(home, "sockets.js");
-  await writeFile(socketsScript, NOTE_SOCKETS);
+  try {
+    await writeFile(socketsScript, NOTE_SOCKETS);
+    await copyCertificateStore(home);
+  } catch (error) {
+    await rm(home, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
   const env = cleanEnvironment(home);
   const session = "navvi";
   // Every command carries the launch settings, so a browser agent-browser has to start again starts behind the gateway too.
@@ -233,11 +277,12 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       // The page sent the tab on (a refresh, a script, a form) and Chromium shows its own error page for the answer.
       // As after a failed load, the document it asked for is the address that matters, and nothing of the error page is the page's.
       const last = lastDocument(requests);
-      const status = typeof last?.status === "number" ? last.status : null;
+      const code = /^(?:net::)?ERR_[A-Z0-9_]+$/.exec(text(record((await one(["eval", ERROR_CODE])).data).result))?.[0];
       return {
         url: text(last?.url) || url,
-        status,
-        ...(status === null ? { failure: "the browser showed its own error page" } : {}),
+        // A status here could be a frame's, and no page of the site is showing: the read has failed whatever it was.
+        status: null,
+        failure: `the browser showed its own error page${code === undefined ? "" : `: ${code}`}`,
         title: "",
         text: "",
         links: [],

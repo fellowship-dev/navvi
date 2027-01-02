@@ -114,6 +114,17 @@ jobs:
         env:
           NAVVI_BROWSER: camoufox
         run: npx vitest run tests/mcp.test.ts
+      - name: Install the tool that writes Chromium's certificate store
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: sudo apt-get install -y --no-install-recommends libnss3-tools
+      - name: MCP server on https pages, with each browser
+        if: ${{ !cancelled() }}
+        env:
+          # Both in one run: a macOS runner lets root add a trusted authority once, and then waits for a person.
+          NAVVI_TEST_HTTPS_BROWSERS: chromium,camoufox
+          # The runner is the test's to change: it is made to trust an authority the test creates.
+          NAVVI_TEST_MACHINE_TRUST: "1"
+        run: npx vitest run tests/mcp-https.test.ts
       - name: Provider contract, attach seam and capability probe (local-process with Chromium)
         if: ${{ !cancelled() }}
         env:
