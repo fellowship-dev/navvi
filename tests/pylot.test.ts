@@ -400,6 +400,19 @@ describe("ready", () => {
     await session.close({ by: "navvi", reason: "the test was done" });
   });
 
+  it("does not wait for an install past the end of the lease", async () => {
+    // The install is never let go, and the wait for it would be a quarter of an hour. Once it has begun, the lease has five seconds left.
+    stub.plan({ holdsInstall: true });
+    let lease = Date.now() + 2_400_000;
+    const now = (): number => (commands(stub).includes("submit-exec") ? lease - 5_000 : Date.now());
+    const session = await provider(stub, { now }).launch(request());
+    lease = Date.parse(stub.box(session.id).expiresAt);
+    const began = Date.now();
+    await expect(session.ready()).rejects.toThrow(/navvi could not be installed in the box.*no answer within 5 s/);
+    expect(Date.now() - began).toBeLessThan(30_000);
+    await session.close({ by: "navvi", reason: "the test was done" });
+  });
+
   it("fails, and stops the box, when the navvi in the box never answers", async () => {
     stub.plan({ guest: "silent" });
     const named = provider(stub, { waits: { readyMs: 2_000 } });
@@ -582,7 +595,7 @@ describe("the lease", () => {
     const late = await relay.navigate({ operation: "read", url: "https://example.com/" });
     expect(late.outcome).toBe("blocked");
     expect(late.reason).toBe(`the box's lease ended at ${first!.expiresAt}`);
-    const receipt: CloseReceipt = { provider: "pylot", account: ACCOUNT, session: first!.id, endedBy: "provider", reason: `the box had ended before this close: Pylot recorded lease_expired at ${first!.expiresAt} (the box's lease ended at ${first!.expiresAt})`, closedAt: first!.expiresAt, browser: "ended" };
+    const receipt: CloseReceipt = { provider: "pylot", account: ACCOUNT, session: first!.id, endedBy: "provider", reason: `the box was not stopped by this close: Pylot recorded lease_expired at ${first!.expiresAt} (the box's lease ended at ${first!.expiresAt})`, closedAt: first!.expiresAt, browser: "ended" };
     expect(late.receipt).toEqual(receipt);
     // navvi did not stop a box Pylot had already stopped, and did not call the read through.
     expect(commands(stub).filter((command) => command === "down")).toEqual([]);
@@ -616,7 +629,7 @@ describe("a box that is gone in the middle of a session", () => {
     const result = await relay.navigate({ operation: "read", url: "https://example.com/" });
     expect(result.outcome).toBe("blocked");
     expect(result.reason).toMatch(/^the navvi in the box did not answer: /);
-    expect(result.receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: id, endedBy: "provider", reason: expect.stringMatching(/^the box had ended before this close: Pylot recorded container_exited at 2027-01-02T07:00:00\.000Z \(the navvi in the box did not answer: /), closedAt: "2027-01-02T07:00:00.000Z", browser: "ended" });
+    expect(result.receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: id, endedBy: "provider", reason: expect.stringMatching(/^the box was not stopped by this close: Pylot recorded container_exited at 2027-01-02T07:00:00\.000Z \(the navvi in the box did not answer: /), closedAt: "2027-01-02T07:00:00.000Z", browser: "ended" });
     expect(commands(stub)).not.toContain("down");
 
     expect((await relay.navigate({ operation: "read", url: "https://example.com/" })).outcome).toBe("complete");
@@ -735,7 +748,7 @@ describe("close", () => {
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
     expect(commands(stub).filter((command) => command === "status").length).toBeGreaterThanOrEqual(3);
     expect(commands(stub)).not.toContain("down");
-    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: "the box had ended before this close: Pylot recorded lease_expired at 2027-01-02T07:40:03.000Z (the caller asked to close)", closedAt: "2027-01-02T07:40:03.000Z", browser: "ended" });
+    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: "the box was not stopped by this close: Pylot recorded lease_expired at 2027-01-02T07:40:03.000Z (the caller asked to close)", closedAt: "2027-01-02T07:40:03.000Z", browser: "ended" });
   });
 
   it("does not say the box ended while Pylot is still stopping it", async () => {

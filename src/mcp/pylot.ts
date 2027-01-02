@@ -306,10 +306,17 @@ class PylotSession implements HostedSession {
     return new Date(this.box.expiresAt).toISOString();
   }
 
+  /** The time a step of the start may take: its own limit, and never past the end of the lease. A lease that is over fails the step. */
+  private inLease(what: string, limitMs: number): number {
+    const left = this.box.expiresAt - this.now();
+    if (left <= 0) throw new Error(`${what}: the box's lease ended at ${this.leaseEnd()}`);
+    return Math.min(limitMs, left);
+  }
+
   /** A `pylot devbox` command that has to succeed for the start to go on. */
   private async step(what: string, args: string[], limitMs: number): Promise<Said> {
     if (this.closed) throw new Error("the session was closed while its box was starting");
-    const said = await this.cli(args, limitMs, this.stopping.signal);
+    const said = await this.cli(args, this.inLease(what, limitMs), this.stopping.signal);
     if (this.closed) throw new Error("the session was closed while its box was starting");
     if (said.code !== 0) throw new Error(`${what}: ${firstLine(said)}`);
     return said;
@@ -337,7 +344,7 @@ class PylotSession implements HostedSession {
     // The package, then its dependencies and the browser, installed by the box from the registry it can reach.
     await this.step("navvi's package could not be copied into the box", ["push", id, join(box.stage, "navvi"), dest], waits.pushMs);
     const install = await this.submit("navvi could not be installed in the box", waits.provisionSeconds, ["sh", "-c", `cd ${dest} && NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm install --omit=dev --no-audit --no-fund && ${this.browserDownload}`]);
-    const installed = await this.cli(["wait", id, install], (waits.provisionSeconds + 30) * 1000, this.stopping.signal);
+    const installed = await this.cli(["wait", id, install], this.inLease("navvi could not be installed in the box", (waits.provisionSeconds + 30) * 1000), this.stopping.signal);
     if (this.closed) throw new Error("the session was closed while its box was starting");
     if (installed.code !== 0) throw new Error(`navvi could not be installed in the box (exit code ${installed.code}): ${plain(installed.stderr.trim().split("\n").pop() || installed.stdout.trim().split("\n").pop() || "the install said nothing")}`);
 
@@ -448,12 +455,13 @@ class PylotSession implements HostedSession {
   /** Starts `pylot devbox forward` and answers with the loopback address it prints. */
   private async openForward(): Promise<string> {
     if (this.closed) throw new Error("the session was closed while its box was starting");
+    const limitMs = this.inLease("pylot's forward could not be opened", this.waits.forwardMs);
     const child = spawn(this.command, ["devbox", "--provider", this.box.route, "forward", this.id, String(this.box.port)], { stdio: ["ignore", "pipe", "pipe"] });
     this.forward = child;
     return new Promise<string>((found, failed) => {
       let out = "";
       let err = "";
-      const timer = setTimeout(() => failed(new Error(`pylot's forward did not give an address within ${Math.round(this.waits.forwardMs / 1000)} s`)), this.waits.forwardMs);
+      const timer = setTimeout(() => failed(new Error(`pylot's forward did not give an address within ${Math.round(limitMs / 1000)} s`)), limitMs);
       child.stdout?.on("data", (chunk) => {
         out += chunk;
         const address = /^http:\/\/127\.0\.0\.1:\d+$/m.exec(out)?.[0];
@@ -507,8 +515,8 @@ class PylotSession implements HostedSession {
       }
       const before = seen.record;
       if (before?.state === "terminated") {
-        // It had ended before this close: the receipt says who ended it, not who noticed.
-        return { ...facts, endedBy: "provider", reason: `the box had ended before this close: ${recorded(before)} (${cause.reason})`, closedAt: before.stoppedAt ?? observed(), browser: "ended" };
+        // This close did not stop it, and whether it had ended before the close began is not in the record: the receipt says who ended it, not who noticed.
+        return { ...facts, endedBy: "provider", reason: `the box was not stopped by this close: ${recorded(before)} (${cause.reason})`, closedAt: before.stoppedAt ?? observed(), browser: "ended" };
       }
       // Pylot began this stop, not the close, and has not recorded it as done.
       if (before?.state === "terminating") return unconfirmed("provider", `Pylot was already stopping it, and had not recorded the stop ${Math.round((Date.now() - waited) / 1000)} s later`);
