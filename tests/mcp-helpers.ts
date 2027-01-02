@@ -320,8 +320,11 @@ export const FALLBACK_SEEN = "navvi-test: local-process was asked for a browser"
  */
 export function testRemote(endpoint: string, over: { reconnectTo?: string; reconnectNeverReady?: boolean } = {}): Provider {
   const launched = new Set<string>();
-  const session = (id: string, at: string, request: LaunchRequest, starting: Promise<PageDriver> = attach(at, request)): ProviderSession =>
-    sessionOf({ id, provider: TEST_REMOTE, account: request.account, endpoint: at, expiry: { idleMs: null, leaseMs: null }, starting });
+  const session = (id: string, at: string, request: LaunchRequest, starting: Promise<PageDriver> = attach(at, request)): ProviderSession => {
+    const made = sessionOf({ id, provider: TEST_REMOTE, account: request.account, endpoint: at, expiry: { idleMs: null, leaseMs: null }, starting });
+    // A closed session is gone: its id cannot be reconnected to.
+    return { ...made, close: (cause) => (launched.delete(id), made.close(cause)) };
+  };
   return {
     name: TEST_REMOTE,
     account: "required",

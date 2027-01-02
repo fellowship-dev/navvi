@@ -72,12 +72,12 @@ export async function connectDevTools(endpoint: string): Promise<Browser> {
 async function commandLine(browser: Browser): Promise<string | null> {
   const session = await browser.newBrowserCDPSession();
   try {
-    const info = (await session.send("SystemInfo.getInfo")) as { commandLine?: string };
-    if (typeof info.commandLine === "string" && info.commandLine !== "") return info.commandLine;
-  } catch {
-    // Some browsers do not answer this one; the next asks the same thing another way.
-  }
-  try {
+    try {
+      const info = (await session.send("SystemInfo.getInfo")) as { commandLine?: string };
+      if (typeof info.commandLine === "string" && info.commandLine !== "") return info.commandLine;
+    } catch {
+      // Some browsers do not answer this one; the next asks the same thing another way.
+    }
     const answer = (await session.send("Browser.getBrowserCommandLine")) as { arguments?: string[] };
     return Array.isArray(answer.arguments) && answer.arguments.length > 0 ? answer.arguments.join(" ") : null;
   } catch {

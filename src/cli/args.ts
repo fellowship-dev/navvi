@@ -591,7 +591,7 @@ Commands
                             --allow-private-host <host> is needed for a local or private origin.
                             --provider <name> says where the browser runs and is required: there is no
                             default and no fallback. local-process is a browser this server starts on this
-                            machine. See docs/providers.md.
+                            machine. See docs/providers.md in the repository.
                             --browser and --headed as below. Takes no other flag.
 
 Input

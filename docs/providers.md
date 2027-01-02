@@ -59,7 +59,9 @@ and leaving it out is itself an answer.
 - `browser` says what became of the browser, and only what was confirmed:
   `ended` (it was the provider's to end, and the end was confirmed),
   `left running` (it was not navvi's: navvi ended its own context and
-  connection without an error, and the same browser answered afterwards),
+  connection without an error, and the same browser answered afterwards:
+  navvi asks the endpoint's host and port which browser is there, and where
+  that gives no answer the receipt says `unknown`),
   `never started` (navvi asked for a browser and none started), or `unknown`
   (none of these could be confirmed, which includes an endpoint nothing
   answered at).
@@ -69,8 +71,9 @@ and leaving it out is itself an answer.
   carry a key; messages name an endpoint by scheme, host and port only.
 
 The `navigate` tool returns the receipt as `receipt` in the result of `close`,
-and in a read that is `blocked` because the browser failed, since navvi then
-ends the session itself. A `close` with no session open has nothing to end and
+and in a read that is `blocked` because the browser failed or was no longer
+there, since navvi then ends the session itself and the next read asks the
+provider for a new one. A `close` with no session open has nothing to end and
 returns none.
 
 ## Capabilities
@@ -96,7 +99,9 @@ macOS ([`tests/provider.test.ts`](../tests/provider.test.ts)):
 | `local-process` | Camoufox (the default), Chromium | `unsupported` | `no` | Chromium: 5 minutes, set by navvi; the next read then starts a new browser, and no receipt is written (stated, not tested). Camoufox: none | none | `ended` |
 | `test-remote` (tests only) | Chromium | `yes` | `no` | none | none | `left running` |
 
-`reconnect: yes` says the browser keeps a tab across a dropped connection.
+`reconnect: yes` says this much: the browser kept a tab when one DevTools
+connection to it was dropped and another was made by session id. It does not
+say that a session comes back after every connection to it was lost.
 `navvi mcp` does not resume a tab yet: every attach reads in a new browser
 context of its own.
 
@@ -132,8 +137,8 @@ nothing and says which part failed:
 **What was observed.** On made-up pages served over plain HTTP from loopback,
 with a Chromium started outside navvi, every client test of the launched
 browsers passes on the attached one
-([`tests/mcp.test.ts`](../tests/mcp.test.ts), on Linux and macOS): the same
-outcomes, and no request reaches an origin that was not granted, by address,
+([`tests/mcp.test.ts`](../tests/mcp.test.ts), on Linux and macOS), with the
+outcomes the Playwright driver gives, and no request reaches an origin that was not granted, by address,
 link, redirect, picture, frame, `fetch`, WebSocket or service worker.
 
 **What was not.** No test page uses HTTPS and none sends WebRTC traffic, on an

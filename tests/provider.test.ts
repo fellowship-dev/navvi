@@ -306,15 +306,43 @@ describe("a provider that cannot be reached or cannot be held", () => {
     }
   }, 120_000);
 
+  it("ends the session with a receipt when the browser it was reading through is gone, and asks for a new one", async () => {
+    const remote = await startRemoteChromium();
+    const { client, stderr } = await connectTestRemote({ endpoint: remote.endpoint, origins: [site.origin] });
+    try {
+      const navigate = navigateWith(client);
+      expect(await navigate({ operation: "read", url: `${site.origin}/` })).toMatchObject({ outcome: "complete", title: "Here" });
+      const served = site.seen.length;
+      await remote.stop();
+      // The browser is gone: this is not a page that did not load, it is a session that is over.
+      const lost = await navigate({ operation: "read", url: `${site.origin}/` });
+      expect(lost).toMatchObject({ outcome: "blocked" });
+      expect(lost.reason).toMatch(/the browser (is no longer there|was lost during the read)/);
+      expect(lost.receipt).toMatchObject({ provider: TEST_REMOTE, endedBy: "navvi", reason: lost.reason, browser: "unknown" });
+      // The next read does not use the dead session: it asks the provider again, and the receipt is another session's.
+      const next = await navigate({ operation: "read", url: `${site.origin}/` });
+      expect(next).toMatchObject({ outcome: "blocked" });
+      expect(next.reason).toContain("no browser answered at the DevTools endpoint");
+      expect(next.receipt?.session).toMatch(/^test-remote-/);
+      expect(next.receipt?.session).not.toBe(lost.receipt?.session);
+      expect(site.seen.length).toBe(served);
+      expect(stderr()).not.toContain(FALLBACK_SEEN);
+    } finally {
+      await client.close();
+      await remote.stop();
+    }
+  }, 120_000);
+
   it("does not attach to a browser that was started without the switches that hold WebRTC", async () => {
     const loose = await startRemoteChromium({ heldWebRtc: false });
+    const served = site.seen.length;
     const { client } = await connectTestRemote({ endpoint: loose.endpoint, origins: [site.origin] });
     try {
       const page = await navigateWith(client)({ operation: "read", url: `${site.origin}/` });
       expect(page).toMatchObject({ outcome: "blocked" });
       expect(page.reason).toContain("navvi did not attach to the browser");
       expect(page.reason).toContain("--webrtc-ip-handling-policy=disable_non_proxied_udp");
-      expect(site.seen).toEqual([]);
+      expect(site.seen.length).toBe(served);
       // Refusing to attach is not ending the browser, and the receipt says so.
       expect(loose.alive()).toBe(true);
       expect(page.receipt).toMatchObject({ endedBy: "navvi", browser: "left running" });
@@ -372,7 +400,12 @@ describe("the capability probe", () => {
     it("reconnects by the id of a session the provider launched, and by no other", async () => {
       const provider = testRemote(remote.endpoint);
       await expect(provider.reconnect!("test-remote-made-up", request())).rejects.toThrow(/has no session/);
-    });
+      // Nor by the id of a session that was closed.
+      const session = await provider.launch(request());
+      await session.ready();
+      expect((await session.close({ by: "caller", reason: "done" })).browser).toBe("left running");
+      await expect(provider.reconnect!(session.id, request())).rejects.toThrow(/has no session/);
+    }, 60_000);
   });
 
   describe("on a provider made up here", () => {
