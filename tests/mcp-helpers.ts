@@ -223,6 +223,62 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
   }
 }
 
+/**
+ * Made-up pages that say something about themselves: tags, headings, a robots header. Every other address is
+ * answered by `otherwise`. `neighbour` is a second granted origin; the pages name it in their tags.
+ */
+export function pagesAboutThemselves(neighbour: () => Site, otherwise: http.RequestListener): http.RequestListener {
+  return (req, res) => {
+    const other = neighbour().origin;
+    const send = (attributes: string, head: string, body: string, headers: http.OutgoingHttpHeaders = {}): void => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers }).end(`<!doctype html><html${attributes}><head><title>About</title>${head}</head><body>${body}</body></html>`);
+    };
+    switch (req.url) {
+      case "/about/full":
+        return send(' lang="en-GB"', `<link rel="canonical" href="${other}/ferry"><meta name="robots" content="noindex, follow">
+          <link rel="alternate" hreflang="es" href="/es/ferry"><link rel="alternate" hreflang="x-default" href="${other}/ferry"><link rel="alternate" type="application/rss+xml" href="/feed">`,
+          `<h1>Ferry  <em>times</em></h1><h2 style="display:none">Nobody sees this</h2><h2 style="visibility:hidden">Nor this</h2><h2> </h2><h3>Winter</h3><h4>Too deep</h4><h2>Summer</h2><p>Two boats.</p>`,
+          { "x-robots-tag": "noarchive" });
+      case "/about/bare":
+        return send("", "", "<p>Three plain words</p>");
+      case "/about/empty-tags":
+        return send(' lang=""', '<link rel="canonical" href=""><link rel="canonical"><meta name="robots" content=" "><meta name="robots"><link rel="alternate" hreflang="" href="/es"><link rel="alternate" hreflang="es" href="">', "<h1></h1><p>Three plain words</p>");
+      case "/about/twice":
+        return send("", '<link rel="canonical" href="/one"><link rel="Canonical" href="/two"><link rel="canonical" href="/one"><meta name="robots" content="index"><meta name="ROBOTS" content="noindex">', "<p>Says two things.</p>", { "x-robots-tag": ["noindex", "otherbot: none"] });
+      case "/about/relative":
+        return send("", '<base href="/deep/"><link rel="canonical" href="page?a=1&amp;b=2"><link rel="alternate" hreflang="es" href="../es/page">', "<p>Relative addresses.</p>");
+      case "/about/many":
+        return send("", "", Array.from({ length: 101 }, (_, i) => `<h2>Part ${i + 1}</h2>`).join(""));
+      case "/about/hundred":
+        return send("", "", Array.from({ length: 100 }, (_, i) => `<h2>${i === 0 ? "n".repeat(200) : `Part ${i + 1}`}</h2>`).join(""));
+      case "/about/long-heading":
+        // The character after the limit is a space, and more follows it.
+        return send("", "", `<h1>${"n".repeat(200)} and more</h1><p>Words.</p>`);
+      case "/about/long-text":
+        return send("", "", `<p>${"tide ".repeat(6_000)}</p>`);
+      case "/about/picture":
+        return send("", "", `<p>Shows a picture of the other origin.</p><img src="${other}/picture.png" alt="">`);
+      case "/about/redefined":
+        // Its own script answers the questions a reader asks of the document.
+        return send(' lang="en"', '<link rel="canonical" href="/true">', `<h1>True heading</h1><p>Redefined.</p><script>
+          const rubbish = { getAttribute: () => ({ not: "text" }), getClientRects: () => [1], innerText: 42, localName: "h9", tagName: "H9" };
+          document.querySelector = () => "rubbish"; document.querySelectorAll = () => [rubbish, rubbish];</script>`);
+      case "/about/rubbish":
+        // Its own script answers in place of the reader's, with fields of the wrong type and far over every limit.
+        return send("", "", `<h1>True heading</h1><p>Rubbish.</p><script>
+          const own = JSON.stringify;
+          JSON.stringify = (value, ...rest) => own(value && value.linksCut !== undefined ? { ...value, links: [], page: {
+            language: { a: 1 }, canonical: [7, null, "", "http://kept.test/", "x".repeat(9000)], robotsTag: "noindex", robotsHeader: "forged", extra: "field",
+            alternates: [{ language: "es" }, "es", { language: "es", url: "http://kept.test/es", more: 1 }],
+            headings: [{ level: 9, text: "nine" }, { level: 1, text: 5 }, ...Array(500).fill({ level: 2, text: "h".repeat(900) })], words: -4 } } : value, ...rest);</script>`);
+      case "/about/sent-on":
+        return send("", '<meta http-equiv="refresh" content="0; url=/about/full">', "<p>Sends the tab on.</p>");
+      default:
+        return otherwise(req, res);
+    }
+  };
+}
+
 /** Runs the `navvi` command in this process, with a stdin that has ended. */
 export async function cli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   const stdout = new PassThrough();
