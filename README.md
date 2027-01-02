@@ -237,8 +237,9 @@ nothing is read:
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each
 page's text, links and `page` with one script of its own, the same for every page. In
-Chromium a second fixed script notes the origin of each WebSocket a page or a
-frame opens, because agent-browser does not list those among a page's requests.
+the Chromium it starts, another reads the error code from Chromium's own error
+page, which no site writes. In Chromium a fixed script also notes the origin of
+each WebSocket a page or a frame opens, because agent-browser does not list those among a page's requests.
 
 **What a page says about itself.** `read` and `follow` return it in `page`, as
 the page gives it: nothing is judged, and no address in it is requested.
@@ -292,7 +293,29 @@ The browser's only route is a proxy inside the server. A request to any other
 origin is answered there and never sent: an address you ask for, a link, a
 redirect, a frame, an image, a script's `fetch`, a WebSocket, a service worker.
 A granted name that resolves to a private address is refused too, unless
-`--allow-private-host` names it.
+`--allow-private-host` names it. An https request reaches the proxy as a tunnel
+to a host and a port, and the first byte sent through it says whether it is TLS:
+a grant for `http` does not open `https` on the same host and port, nor the
+reverse. In that one case the proxy has already connected to the port, which the
+other grant allows, and it closes the connection without passing anything on. A
+new tunnel is closed when its first byte has not come within 30 seconds; once it
+is in use it has no such limit.
+
+**Certificates.** An https page is read only when the browser accepts its
+certificate. Otherwise the result is `blocked`, and `reason` carries the
+browser's own error when it reports one: `ERR_CERT_AUTHORITY_INVALID` (Chromium) or
+`SEC_ERROR_UNKNOWN_ISSUER` (Camoufox) for an authority it does not trust,
+`ERR_CERT_COMMON_NAME_INVALID` or `SSL_ERROR_BAD_CERT_DOMAIN` for a certificate
+of another name. No option turns this check off. To read pages under a company's
+own authority, the browser has to find that authority where it looks:
+
+| | Chromium | Camoufox |
+|---|---|---|
+| macOS | The system keychain | The system keychain |
+| Linux | The certificate database in your home, `~/.pki/nssdb`, the one a Chromium you start yourself uses. Its certificates, not its private keys or modules, are copied when the browser starts (`certutil -d sql:$HOME/.pki/nssdb -A -t "C,," -n <name> -i <file>`) | Its own folder only: a [Firefox policy](https://mozilla.github.io/policy-templates/#certificates--install) with `Certificates.Install` in `distribution/policies.json` under the folder `npx camoufox-js@0.12.0 path` prints. A new download of Camoufox may remove it |
+
+On Linux neither browser reads the system's list in `/etc/ssl/certs`, and
+Camoufox does not read `~/.pki/nssdb` or a policy in `/etc/firefox`.
 
 A page's text is taken once the page has loaded and the browser has asked the
 proxy for nothing new for half a second; a page that keeps asking is read
