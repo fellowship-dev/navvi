@@ -5,6 +5,7 @@
 ## Start here
 
 - [SKILL.md](SKILL.md): the agent skill. The one command, `--work`, the no-key question protocol on stdio, the file-and-resume path (exit 3), choosers, input contract, output shape, exit codes and limits.
+- [README: MCP server](README.md#mcp-server): `navvi mcp`, one `navigate` tool (read, follow, close) that reaches only the origins you start it with; for an agent that needs to read pages, not build a scraper.
 - [README: Install](README.md#install): from zero to records in three lines.
 - [README: Why use Jev](README.md#why-use-jev): the decision race — the same 19 real navigation questions: Jev 3.5 s, Haiku over the API 12.6 s, Haiku through Claude Code 31-38 s, all 19/19.
 - [README: How it works](README.md#how-it-works): one compiler, cheapest evidence first, questions instead of guesses, zero-model replay.
