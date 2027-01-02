@@ -1,0 +1,258 @@
+// A stand-in for the `pylot` command, for tests/pylot.test.ts. It speaks the
+// part of `pylot devbox --provider cloudflare ...` the pylot provider uses,
+// and keeps its "boxes" as files under the directory NAVVI_PYLOT_STUB names.
+// Nothing here reaches a network beyond loopback.
+//
+//   plan.json   what the test wants to happen (see `plan` below)
+//   calls.jsonl every command line this stand-in was run with
+//   boxes/      one record per box, the shape `status --json` prints
+//   files/      what `push` copied "into the box"
+//
+// A box's navvi is one of two things. By default a made-up one that answers
+// the three MCP methods the provider uses and keeps a cookie like a browser
+// would. With `plan.guest: "real"` it is the repository's own pylot-guest and
+// `navvi mcp`, run on this machine, so a test can go through a real browser.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SELF = fileURLToPath(import.meta.url);
+const REPO = resolve(dirname(SELF), "..", "..");
+const state = process.env.NAVVI_PYLOT_STUB;
+if (!state) fail("NAVVI_PYLOT_STUB is not set", 2);
+
+function fail(message, code = 1) {
+  process.stderr.write(`error: ${message}\n`);
+  process.exit(code);
+}
+
+const read = (file, otherwise) => (existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : otherwise);
+const plan = read(join(state, "plan.json"), {});
+const boxFile = (id) => join(state, "boxes", `${id}.json`);
+const save = (box) => (mkdirSync(join(state, "boxes"), { recursive: true }), writeFileSync(boxFile(box.id), JSON.stringify(box)));
+/** Where a path "in the box" is kept on this machine. */
+const inBox = (id, path) => join(state, "files", id, path.replace(/^\/+/, ""));
+
+function endGuest(id) {
+  const pid = read(join(state, `guest-${id}.pid`), null);
+  if (pid !== null) {
+    try {
+      // The guest leads its own process group, so the navvi and the browser under it end with it.
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // It had ended already.
+    }
+  }
+  rmSync(join(state, `guest-${id}.pid`), { force: true });
+  rmSync(join(state, `guest-${id}.port`), { force: true });
+}
+
+/** The record of a box, after the stop a lease brings. */
+function load(id) {
+  if (!existsSync(boxFile(id))) fail("No Cloudflare devbox matches that ID");
+  const box = read(boxFile(id));
+  if (box.state === "ready" && Date.now() >= Date.parse(box.expiresAt)) {
+    Object.assign(box, { state: "terminated", stoppedAt: box.expiresAt, endReason: "lease_expired" });
+    save(box);
+    endGuest(id);
+  }
+  return box;
+}
+
+const RECIPES = {
+  "browser-box": { kind: "runtime", port: 8080, profile: "fixture", previewPort: 3000, browser: "chromium", leaseSeconds: 2400 },
+  "plain-box": { kind: "runtime", port: 8080, profile: "fixture", previewPort: 3000, leaseSeconds: 2400 },
+  "closed-box": { kind: "runtime", port: 8080, profile: "fixture", browser: "chromium", leaseSeconds: 2400 },
+};
+
+// ------------------------------------------------------------ the made-up navvi of a box
+
+/** `__guest <id> <config file> <argv json>`: what `submit-exec ... node .../pylot-guest.js <config>` starts. */
+async function guest(id, configFile) {
+  const config = read(configFile);
+  rmSync(configFile, { force: true });
+  if (plan.guest === "silent") return new Promise(() => setInterval(() => undefined, 60_000));
+  if (plan.guestListensAfterMs) await new Promise((tick) => setTimeout(tick, plan.guestListensAfterMs));
+  const port = await freePort();
+  if (plan.guest === "real") {
+    // The box's own files are not there: run this repository's guest and command, with the arguments the provider wrote.
+    const real = join(state, `guest-${id}.real.json`);
+    writeFileSync(real, JSON.stringify({ ...config, port, argv: ["--import", "tsx", join(REPO, "bin", "cli.ts"), ...config.argv.slice(1)] }));
+    const child = spawn(process.execPath, ["--import", "tsx", join(REPO, "src", "mcp", "pylot-guest.ts"), real], { stdio: ["ignore", "ignore", "pipe"], cwd: REPO });
+    child.stderr.on("data", (chunk) => {
+      appendFileSync(join(state, `guest-${id}.stderr`), chunk);
+      if (String(chunk).includes("listening on port")) writeFileSync(join(state, `guest-${id}.port`), String(port));
+    });
+    return new Promise((done) => child.once("exit", done));
+  }
+  // The cookie jar of this box's browser; `plan.keepsCookies` makes every box share one, which no real box does.
+  const jar = plan.keepsCookies ? join(state, "cookies.json") : join(state, `cookies-${id}.json`);
+  const said = (method) => appendFileSync(join(state, `rpc-${id}.log`), `${method}\n`);
+  const navigate = (call) => {
+    if (call.operation !== "read") return { outcome: "denied", source: "about:blank", reason: "the made-up navvi only reads" };
+    const url = new URL(call.url);
+    if (url.pathname === "/outside") return { outcome: "denied", source: url.href, reason: `${url.origin} is not a granted origin` };
+    if (url.pathname === "/probe") {
+      const cookies = read(jar, {});
+      const sent = cookies.probe ?? "none";
+      if (url.searchParams.get("set")) writeFileSync(jar, JSON.stringify({ probe: url.searchParams.get("set") }));
+      return { outcome: "complete", source: url.href, status: 200, title: "navvi probe", text: `navvi probe cookie: ${sent}`, links: [], browser: "chromium", driver: "agent-browser" };
+    }
+    // The text is the command line this navvi was started with, so a test can see the grant and the browser it was given.
+    return { outcome: "complete", source: url.href, status: 200, title: "Read in the box", text: JSON.stringify(config.argv), links: [], browser: "chromium", driver: "agent-browser" };
+  };
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const send = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+      if (req.method !== "POST" || req.url !== "/rpc" || req.headers.authorization !== `Bearer ${config.secret}`) {
+        said(`refused ${req.method} ${req.url}`);
+        return send(404, { error: "not found" });
+      }
+      const message = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      said(message.method);
+      if (message.id === undefined) return send(202, {});
+      const result =
+        message.method === "initialize"
+          ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "navvi", version: "0" } }
+          : message.method === "tools/list"
+            ? { tools: (plan.tools ?? ["navigate"]).map((name) => ({ name })) }
+            : message.method === "tools/call"
+              ? ((structuredContent) => ({ content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent }))(navigate(message.params.arguments))
+              : undefined;
+      if (result === undefined) return send(200, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+      setTimeout(() => send(200, { jsonrpc: "2.0", id: message.id, result }), plan.answersAfterMs ?? 0);
+    });
+  });
+  await new Promise((listening) => server.listen(port, "127.0.0.1", listening));
+  writeFileSync(join(state, `guest-${id}.port`), String(port));
+  return new Promise(() => undefined);
+}
+
+function freePort() {
+  return new Promise((found) => {
+    const probe = createTcpServer();
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address();
+      probe.close(() => found(port));
+    });
+  });
+}
+
+// ------------------------------------------------------------ the commands
+
+async function main(argv) {
+  if (argv[0] === "__guest") return guest(argv[1], argv[2]);
+  mkdirSync(state, { recursive: true });
+  appendFileSync(join(state, "calls.jsonl"), `${JSON.stringify(argv)}\n`);
+  // The provider is named on every command; this stand-in is only the cloudflare route.
+  if (argv[0] !== "devbox" || argv[1] !== "--provider" || argv[2] !== "cloudflare") fail("this stand-in only takes: devbox --provider cloudflare <command>", 2);
+  const [command, ...args] = argv.slice(3);
+
+  if (command === "recipes") {
+    if (plan.recipesFail) fail(plan.recipesFail);
+    return console.log(JSON.stringify(plan.recipes ?? RECIPES));
+  }
+  if (command === "up") {
+    const id = randomUUID();
+    const start = () => {
+      const now = Date.now();
+      save({ id, recipe: args[0], label: args[args.indexOf("--label") + 1], state: "ready", port: 8080, previewPort: 3000, createdAt: new Date(now).toISOString(), readyAt: new Date(now).toISOString(), expiresAt: new Date(now + (plan.leaseSeconds ?? 2400) * 1000).toISOString(), turns: [] });
+    };
+    if (plan.upFails) {
+      if (plan.upLeavesBox) {
+        process.stderr.write(`Starting ${id}\n`);
+        start();
+      }
+      fail(plan.upFails);
+    }
+    process.stderr.write(`Starting ${id}\n`);
+    start();
+    return console.log(id);
+  }
+  if (command === "ls") {
+    const dir = join(state, "boxes");
+    return console.log(JSON.stringify(existsSync(dir) ? readdirSync(dir).map((file) => load(file.replace(/\.json$/, ""))) : []));
+  }
+
+  const box = load(args[0]);
+  if (command === "status") {
+    if (plan.statusFails) fail(plan.statusFails);
+    const { turns: _turns, ...record } = box;
+    return console.log(JSON.stringify({ ...record, remainingSeconds: box.state === "ready" ? Math.max(0, Math.floor((Date.parse(box.expiresAt) - Date.now()) / 1000)) : 0 }));
+  }
+  if (command === "down") {
+    if (plan.downFails) fail(plan.downFails);
+    if (box.state !== "terminated") {
+      Object.assign(box, { state: "terminated", stoppedAt: new Date().toISOString(), endReason: "operator_stop" });
+      save(box);
+    }
+    endGuest(box.id);
+    return console.log(`${box.id} terminated`);
+  }
+  if (command === "turns") return console.log(JSON.stringify(box.turns));
+  if (box.state !== "ready") fail(`The Cloudflare devbox ${box.id} is ${box.state}`);
+
+  if (command === "push") {
+    const [, source, dest] = args;
+    if (plan.pushFails) fail(plan.pushFails);
+    if (existsSync(inBox(box.id, dest))) fail(`${dest} exists in the devbox`);
+    cpSync(source, inBox(box.id, dest), { recursive: true });
+    return console.log(`Sent to ${dest}`);
+  }
+  if (command === "submit-exec") {
+    const seconds = Number(args[1]);
+    const remaining = Math.floor((Date.parse(box.expiresAt) - Date.now()) / 1000);
+    if (!Number.isInteger(seconds) || args[2] !== "--") fail("Use submit-exec <id> <seconds> -- <argv...>");
+    if (seconds > remaining) fail(`${seconds} seconds is more than the ${remaining} the lease has left`);
+    const run = args.slice(3);
+    const turn = { id: randomUUID(), status: "running", exec: null, run };
+    if (run[0] === "sh") {
+      // The install. Nothing is installed here; the plan says how it ended.
+      Object.assign(turn, { status: "done", exec: { exitCode: plan.installExit ?? 0 }, output: plan.installSays ?? "added 1 package" });
+    } else if (run[0] === "node" && run[1].endsWith("pylot-guest.js")) {
+      const child = spawn(process.execPath, [SELF, "__guest", box.id, inBox(box.id, run[2])], { detached: true, stdio: "ignore", env: process.env });
+      child.unref();
+      writeFileSync(join(state, `guest-${box.id}.pid`), String(child.pid));
+    } else fail("this stand-in does not run that command");
+    box.turns.push(turn);
+    save(box);
+    return console.log(turn.id);
+  }
+  if (command === "wait") {
+    const turn = box.turns.find((entry) => entry.id === args[1]);
+    if (!turn) fail("No turn matches that ID");
+    process.stdout.write(`${turn.output ?? ""}\n`);
+    return process.exit(turn.exec?.exitCode ?? 0);
+  }
+  if (command === "forward") {
+    if (String(box.previewPort) !== args[1]) fail(`${box.recipe} does not expose that port`);
+    if (plan.forwardFails) fail(plan.forwardFails);
+    // Like Pylot's: a loopback address at once, and 503 until something in the box listens.
+    const server = createServer((req, res) => {
+      const portFile = join(state, `guest-${box.id}.port`);
+      if (!existsSync(portFile) || load(box.id).state !== "ready") return res.writeHead(503).end("Devbox service is starting");
+      const upstream = httpRequest({ host: "127.0.0.1", port: Number(readFileSync(portFile, "utf8")), path: req.url, method: req.method, headers: req.headers }, (answer) => {
+        res.writeHead(answer.statusCode ?? 502, answer.headers);
+        answer.pipe(res);
+      });
+      upstream.on("error", () => res.writeHead(502).end("Devbox service is not answering"));
+      req.pipe(upstream);
+    });
+    await new Promise((listening) => server.listen(0, "127.0.0.1", listening));
+    writeFileSync(join(state, `forward-${box.id}.pid`), String(process.pid));
+    console.log(`http://127.0.0.1:${server.address().port}`);
+    const stop = () => process.exit(0);
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+    return new Promise(() => undefined);
+  }
+  fail("Unsupported command or arguments. Run pylot-cloudflare devbox --help");
+}
+
+await main(process.argv.slice(2));
