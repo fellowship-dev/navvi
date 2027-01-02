@@ -1,7 +1,7 @@
 import { isPrivateHost } from "../input/schema.js";
 
 /**
- * The origins one `navvi mcp` server may reach. An origin is a scheme, a host
+ * The origins one `navvi mcp` server, or one `navvi gateway`, may reach. An origin is a scheme, a host
  * and a port, exactly as the browser compares them: `https://example.com` does
  * not cover `http://example.com`, `https://www.example.com` or
  * `https://example.com:8443`. There is no wildcard and no default.
@@ -43,7 +43,7 @@ export function parseOrigin(value: string): string {
 
 /** The grant a server starts with; throws a `GrantError` when it is empty or an entry is not an exact origin. */
 export function parseGrant(origins: readonly string[], allowPrivateHosts: readonly string[] = []): Grant {
-  if (origins.length === 0) throw new GrantError(`navvi mcp needs at least one --allow-origin; nothing is allowed by default (${example})`);
+  if (origins.length === 0) throw new GrantError(`at least one --allow-origin is needed; nothing is allowed by default (${example})`);
   const parsed: string[] = [];
   for (const value of origins) {
     const origin = parseOrigin(value);
