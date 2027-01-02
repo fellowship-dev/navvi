@@ -352,6 +352,7 @@ describe("a provider that cannot be reached or cannot be held", () => {
       expect(lost.receipt).toMatchObject({ provider: TEST_REMOTE, endedBy: "navvi", reason: lost.reason, browser: "unknown" });
       const next = await navigate({ operation: "read", url: `${late.origin}/` });
       expect(next.reason).toContain("no browser answered at the DevTools endpoint");
+      expect(next.receipt?.session).toMatch(/^test-remote-/);
       expect(next.receipt?.session).not.toBe(lost.receipt?.session);
     } finally {
       await client.close();
