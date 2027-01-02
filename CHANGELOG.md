@@ -22,6 +22,13 @@ One compiler, Jev first.
   that port. When a page sends the tab to an address that fails, `reason` names
   the browser's error when it reports one. A certificate the browser does not accept is always
   `blocked`; the README says where each browser looks for a company's authority.
+- **What a page says about itself.** `read` and `follow` of `navvi mcp` also
+  return `page`: the language, the canonical addresses, the robots rule from the
+  tag and from the `X-Robots-Tag` header, the alternate-language addresses, the
+  headings of levels 1 to 3 and the word count of the visible text. A field the
+  page does not state is absent, a duplicate tag is shown twice, and a header
+  the browser did not report is `unknown`. `page` is held to 20,000 characters
+  and says what it left out. Nothing more is requested.
 - **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
   is no default provider and no fallback. `local-process`, the browser the
   server starts itself, is the one built in, and behaves as before.

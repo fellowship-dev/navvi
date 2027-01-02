@@ -1,6 +1,6 @@
 import { isUsableResponse } from "../browser/network-capture.js";
 import type { BrowserName } from "../input/schema.js";
-import { DriverError, type PageCapture, type PageDriver } from "./driver.js";
+import { DriverError, type PageCapture, type PageDriver, type PageFacts } from "./driver.js";
 import { isGranted, originOf, type Grant } from "./grant.js";
 import type { CloseCause, CloseReceipt, ProviderSession } from "./provider.js";
 
@@ -9,14 +9,15 @@ import type { CloseCause, CloseReceipt, ProviderSession } from "./provider.js";
  * without one.
  *
  * - `complete`: the page loaded with a status below 400, has visible text,
- *   nothing was cut, and no request the page or its frames made while it was
+ *   neither its text nor its links were cut, and no request the page or its frames made while it was
  *   read was refused. A worker's requests are held to the grant by the gateway,
  *   but a browser may not report them as the page's, so a refused one may be
  *   missing from `refused`.
  * - `partial`: the page loaded, but the capture is not the whole page: it has
  *   no visible text, some of what it asked for was refused, the text, the
  *   links or a link's text were cut at a limit, or the status of the document
- *   is not known. `reason` says which.
+ *   is not known. `reason` says which. A list cut in `page` is said there, in
+ *   `cut`, and does not make the capture partial, which is about text and links.
  * - `denied`: the grant refused the request before the browser was asked, or a
  *   redirect left the grant. Nothing was sent to the refused origin. A `ref`
  *   that is not a link of the page last read is `denied` too.
@@ -56,6 +57,8 @@ export interface NavigateResult {
   title?: string;
   text?: string;
   links?: LinkRecord[];
+  /** What the page says about itself. Absent from a capture when it could not be read. */
+  page?: PageFacts;
   /** Origins outside the grant that the page asked for. A granted host the gateway refused is named in `reason`. */
   refused?: string[];
   /** The origins this server may reach. Given with an origin that was denied and with a capture that lists refused origins. */
@@ -66,7 +69,7 @@ export interface NavigateResult {
   receipt?: CloseReceipt;
 }
 
-export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200 } as const;
+export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000, pageChars: 20_000 } as const;
 
 const ABOUT_BLANK = "about:blank";
 
@@ -221,6 +224,7 @@ export class Navigator {
       title: capture.title,
       text: text.slice(0, LIMITS.textChars),
       links,
+      ...(capture.page !== undefined ? { page: capture.page } : {}),
       ...(refused.length > 0 ? { refused, granted: [...grant.origins] } : {}),
       ...by,
     };
