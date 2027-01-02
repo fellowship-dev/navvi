@@ -230,7 +230,7 @@ nothing is read:
 
 | `operation` | Input | Result |
 |---|---|---|
-| `read` | `url` | The page's title, its visible text, its links and, in `page`, what it says about itself (below). Each link has a `ref`, its address and whether the grant covers it. |
+| `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
 | `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
 | `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. With no session open there is nothing to end and no receipt. The next `read` starts a new one. |
 
@@ -241,8 +241,8 @@ the Chromium it starts, another reads the error code from Chromium's own error
 page, which no site writes. In Chromium a fixed script also notes the origin of
 each WebSocket a page or a frame opens, because agent-browser does not list those among a page's requests.
 
-**What a page says about itself.** `read` and `follow` return it in `page`, as
-the page gives it: nothing is judged, and no address in it is requested.
+**What a page says about itself.** `read` and `follow` also return it, in
+`page`, as the page gives it: nothing is judged, and no address in it is requested.
 
 ```json
 "page": {
