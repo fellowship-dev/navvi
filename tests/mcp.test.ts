@@ -29,7 +29,7 @@ import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, R
 
 let outsider: Site;
 let site: Site;
-/** Answers held until the service worker of `/worker` has made both its requests. */
+/** Answers held until the worker of `/worker` or `/shared-worker` has made all its requests. */
 const afterWorker: Array<() => void> = [];
 
 const pages = madeUpPages(() => outsider, afterWorker);
@@ -1046,6 +1046,15 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(page.refused).toEqual(WORKER_OUTCOME[browser] === "partial" ? [outsider.origin] : undefined);
     // The worker ran and reached its own origin after its other request was stopped.
     expect(site.seen).toContain("GET /worker-ran");
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
+  it("holds a shared worker to the grant too, in each way a worker can ask", async () => {
+    const page = await read(`${site.origin}/shared-worker`);
+    expect(page).toMatchObject({ source: `${site.origin}/shared-worker`, title: "Shared worker" });
+    // The worker ran to its end, and each way reached its own origin after the other origin was asked the same way.
+    expect(site.seen).toEqual(expect.arrayContaining(["GET /shared-part.js", "GET /shared-fetch", "UPGRADE /shared-socket", "GET /shared-events", "GET /shared-worker-ran"]));
     await settle(500);
     expect(outsider.seen).toEqual([]);
   }, 60_000);
