@@ -1223,6 +1223,8 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
         case "/reloads-loaded":
           // Loads itself again as soon as it has loaded.
           return send(200, text("Reloads loaded", time === 1 ? "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>" : ""), time === 1 ? undefined : "second");
+        case "/reloads-loaded-broken":
+          return time === 1 ? send(200, text("Well", "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>")) : send(503, text("Busy"));
         case "/renames":
           return send(200, text("Renames", "<script>history.replaceState({}, '', location.href)</script>"), "noarchive");
         case "/reloads-late":
@@ -1250,8 +1252,8 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
     await server?.close();
   });
 
-  /** A tab of its own. `opened` is called each time Playwright has answered `goto`. */
-  async function tab(opened: (reports: ReturnType<typeof holdDocumentReports>) => void) {
+  /** A tab of its own. `opened` is called each time Playwright has answered `goto`, and `taken` each time the page's text was taken. */
+  async function tab(opened: (reports: ReturnType<typeof holdDocumentReports>) => void, taken: (reports: ReturnType<typeof holdDocumentReports>) => void = () => undefined) {
     const page = await launched.context.newPage();
     await page.goto(CANARY_URL);
     const reports = holdDocumentReports(page);
@@ -1263,6 +1265,12 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
       opened(reports);
       return response;
     };
+    const evaluate = page.evaluate.bind(page) as (script: string) => Promise<unknown>;
+    page.evaluate = (async (script: string) => {
+      const answer = await evaluate(script);
+      taken(reports);
+      return answer;
+    }) as typeof page.evaluate;
     const driver = drivePage(page, { gatewayUrl: gateway.url, quiet: gateway.quiet, granted: () => true, loopbackCanaryUrl: "", headed: false }, { browser: "camoufox", close: async () => "ended" });
     const navigator = new Navigator({ grant: parseGrant([server.origin], ["127.0.0.1"]), start: async () => fakeSession(driver) });
     return {
@@ -1288,6 +1296,12 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
     expect(page, JSON.stringify(page)).toMatchObject({ outcome: "complete", status: 200, title: "Plain", page: { robotsHeader: "noarchive" } });
     const broken = await read("/broken");
     expect(broken, JSON.stringify(broken)).toMatchObject({ outcome: "blocked", status: 500 });
+  });
+
+  it.concurrent("has the status of that page when the request is reported a second after the text was taken", async () => {
+    const { read } = await tab(() => undefined, (reports) => void setTimeout(() => reports.release(), 1_000));
+    const page = await read("/plain?later");
+    expect(page, JSON.stringify(page)).toMatchObject({ outcome: "complete", status: 200, page: { robotsHeader: "noarchive" } });
   });
 
   it.concurrent("has no status when the request is never reported", async () => {
@@ -1334,6 +1348,13 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
       clearInterval(passing);
     }
     expect(asked["GET /reloads-loaded"]).toBe(2);
+  });
+
+  it.concurrent("does not call a failing page complete for the document still reported as shown", async () => {
+    // The text is the failing page's, and Playwright has heard neither of that page nor of its request.
+    const { read, reports } = await tab(() => undefined, (held) => held.release(0, 1));
+    reports.holdDocuments(1);
+    expectUnknown(await read("/reloads-loaded-broken"), "Busy");
   });
 
   it.concurrent("takes no answer from the read before", async () => {

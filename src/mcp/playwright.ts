@@ -109,6 +109,12 @@ const idOf = (read: () => unknown): string | undefined => {
 const shownDocument = (page: Page): string | undefined => idOf(() => (inside(page) as { mainFrame(): { _currentDocument: { documentId?: unknown } } }).mainFrame()._currentDocument.documentId);
 const requestedDocument = (request: Request): string | undefined => idOf(() => (inside(request) as { _documentId?: unknown })._documentId);
 
+/**
+ * `READ_PAGE`, and the status the document it ran in says it was answered with. One evaluation, so both are of one
+ * document. That status is the page's word: it can rule an answer out, and is never the answer.
+ */
+const READ_PAGE_AND_STATUS = `[${READ_PAGE}, performance.getEntriesByType("navigation")[0]?.responseStatus]`;
+
 /** Resolves with null when the work fails or takes longer than the limit. */
 async function within<T>(work: Promise<T>, limitMs: number): Promise<T | null> {
   let timer: NodeJS.Timeout | undefined;
@@ -249,9 +255,11 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
    * The answer to the document with this id, for when Playwright gave none. The browser can show a document before it
    * reports the request for it; Playwright then no longer joins the two, and the request is reported a moment later.
    * Only a request with the document's own id counts. A redirect on the way has that id too: it is never the answer,
-   * and neither is a request that broke off. Null when no answer comes in time.
+   * and neither is a request that broke off. The browser starts a document before it reports it, so the text can
+   * already be the next one's: the answer must have the status the document that was read says it has. Null otherwise,
+   * and when no answer comes in time.
    */
-  async function lateAnswer(id: string): Promise<Opened["response"]> {
+  async function lateAnswer(id: string, ownStatus: unknown): Promise<Opened["response"]> {
     const limit = Date.now() + CAPTURE_TIMEOUT_MS;
     while (Date.now() < limit) {
       const request = documentRequests.filter((one) => requestedDocument(one) === id).at(-1);
@@ -259,7 +267,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
         if (request.failure() !== null) return null;
         const response = await within(request.response(), limit - Date.now());
         const redirects = response !== null && response.status() >= 300 && response.status() <= 399;
-        if (response !== null && !redirects && (await within(response.finished().then(() => true), ARRIVAL_POLL_MS)) === true) return answerOf(response);
+        if (response !== null && !redirects && (await within(response.finished().then(() => true), ARRIVAL_POLL_MS)) === true) return response.status() === ownStatus ? answerOf(response) : null;
       }
       await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
     }
@@ -306,7 +314,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
     let sentOnAnswer: Opened["response"] = null;
     /** The document the text was taken from, when Playwright gave no response for the page that was asked for. */
-    let unanswered: string | undefined;
+    let unanswered: { id: string; ownStatus: unknown } | undefined;
     /** When the page the tab was sent to must have loaded; set when the read first waits for it. */
     let deadline: number | undefined;
     for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
@@ -345,18 +353,21 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       try {
         // One evaluation gives the address, the title, the text and the links, so they are of one document.
         const shownBefore = shownDocument(page);
-        const answer = page.evaluate(READ_PAGE);
+        const noResponse = opened.response === null && taking === undefined;
+        const answer = page.evaluate<unknown>(noResponse ? READ_PAGE_AND_STATUS : READ_PAGE);
         answer.catch(() => undefined);
         const late = new Promise<never>((_, expired) => {
           timer = setTimeout(() => expired(new Error("the tab was between two documents and showed neither")), CAPTURE_TIMEOUT_MS);
         });
-        const taken = parsePageContent(await Promise.race([answer, late]));
+        const said = await Promise.race([answer, late]);
+        const [pageSaid, ownStatus] = noResponse && Array.isArray(said) ? (said as unknown[]) : [said];
+        const taken = parsePageContent(pageSaid);
         // The page sent the tab on while the text was taken: the text is the old page's, so it is taken again.
         if (sentOn !== taking || (sentOn !== undefined && !arrived())) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
         content = taken;
         // The same document before and after the question, so the text is its text. Had the tab shown it already before
         // the read, only the address changed inside it, and no request is to come.
-        if (opened.response === null && taking === undefined && shownBefore !== before && shownDocument(page) === shownBefore) unanswered = shownBefore;
+        if (noResponse && shownBefore !== undefined && shownBefore !== before && shownDocument(page) === shownBefore) unanswered = { id: shownBefore, ownStatus };
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.
         failure = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
@@ -367,7 +378,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     // Nothing was read: the result is about the last address the tab was sent to.
     if (content === undefined) return failed(failure);
     const shown = originOf(content.url) !== null ? content.url : page.url();
-    const late = unanswered === undefined ? null : await lateAnswer(unanswered);
+    const late = unanswered === undefined ? null : await lateAnswer(unanswered.id, unanswered.ownStatus);
     // The status is the one of the document that was read: the response is for its address, and the tab was
     // sent there once. A page that loaded itself again has a second document at that address; its status is not known.
     const loads = documents.filter((document) => withoutFragment(document) === withoutFragment(shown)).length;
