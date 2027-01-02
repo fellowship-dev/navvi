@@ -26,6 +26,11 @@ import { drivePage, showsCanary } from "./playwright.js";
  * nothing is read. Closing ends navvi's context and its connection. The browser
  * is never ended here; it is not navvi's.
  *
+ * What this shows and what it takes on trust: the two pages are shown by this
+ * browser, so the route is observed. The WebRTC switches are read, not tried:
+ * navvi trusts the command line the browser reports, and no test sends WebRTC
+ * traffic.
+ *
  * Only a browser that speaks the DevTools protocol can be attached. Chromium
  * does. Camoufox is Firefox and does not.
  */
@@ -44,14 +49,22 @@ export function endpointName(endpoint: string): string {
   }
 }
 
-const firstLine = (error: unknown): string => (error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error));
+/** A message with every address in it cut to scheme, host and port, so an endpoint's key does not reach a result or a log. */
+export function withoutAddressDetails(message: string): string {
+  return message.replace(/\b(?:wss?|https?):\/\/[^\s"'<>)]+/g, (address) => endpointName(address));
+}
 
-/** A DevTools connection to a browser that is already running. Throws a `DriverError` when nothing answers; nothing is started in its place. */
+const said = (error: unknown): string => withoutAddressDetails(error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error));
+
+/**
+ * A DevTools connection to a browser that is already running. Throws a `DriverError` when nothing answers; nothing
+ * is started in its place, and what became of a browser there is not known.
+ */
 export async function connectDevTools(endpoint: string): Promise<Browser> {
   try {
     return await chromium.connectOverCDP(endpoint, { timeout: CONNECT_TIMEOUT_MS });
   } catch (error) {
-    throw new DriverError(`no browser answered at the DevTools endpoint ${endpointName(endpoint)}, and no other browser was started in its place: ${firstLine(error)}`);
+    throw new DriverError(`no browser answered at the DevTools endpoint ${endpointName(endpoint)}, and no other browser was started in its place: ${said(error)}`, "unknown");
   }
 }
 
@@ -82,25 +95,35 @@ export function webRtcNotHeld(line: string): string[] {
   return WEBRTC_HELD_ARGS.filter((arg) => (arg.startsWith(`${WEBRTC_POLICY_SWITCH}=`) ? policy !== arg : !words.includes(arg)));
 }
 
-/** Whether a browser still answers at the endpoint: it says which browser it is. */
-async function stillAnswers(endpoint: string): Promise<boolean> {
+/**
+ * Which browser answers at the endpoint: the address of its own DevTools socket, which carries an id the browser
+ * makes up when it starts. Null when nothing answers, or the answer is not a browser's.
+ */
+async function browserAt(endpoint: string): Promise<string | null> {
   try {
     const url = new URL(endpoint);
     const answer = await fetch(`http://${url.host}/json/version`, { signal: AbortSignal.timeout(STILL_THERE_TIMEOUT_MS) });
-    return answer.ok && typeof ((await answer.json()) as { Browser?: unknown }).Browser === "string";
+    const socket = answer.ok ? ((await answer.json()) as { webSocketDebuggerUrl?: unknown }).webSocketDebuggerUrl : undefined;
+    return typeof socket === "string" && socket !== "" ? new URL(socket).pathname : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
 /** A driver for the browser at `endpoint`, held to the gateway. Throws a `DriverError`, and reads nothing, when the browser cannot be reached or cannot be held. */
 export async function attach(endpoint: string, options: DriverOptions): Promise<PageDriver> {
   const browser = await connectDevTools(endpoint);
+  const attachedTo = await browserAt(endpoint);
   let context: BrowserContext | undefined;
-  /** Lets go of the browser: navvi's context and its connection, nothing else. */
-  const release = async (): Promise<void> => {
-    await context?.close().catch(() => undefined);
-    await browser.close().catch(() => undefined);
+  /**
+   * Lets go of the browser: navvi's context and its connection, nothing else. `left running` only when both were
+   * ended without an error and the same browser answers afterwards; otherwise what became of it is not known.
+   */
+  const release = async (): Promise<BrowserFate> => {
+    let letGo = true;
+    await context?.close().catch(() => (letGo = false));
+    await browser.close().catch(() => (letGo = false));
+    return letGo && attachedTo !== null && (await browserAt(endpoint)) === attachedTo ? "left running" : "unknown";
   };
   try {
     const line = await commandLine(browser);
@@ -112,18 +135,14 @@ export async function attach(endpoint: string, options: DriverOptions): Promise<
     await context.addInitScript(NOTE_SOCKETS);
     const page = await context.newPage();
     await showsCanary(page, CANARY_URL).catch((error: unknown) => {
-      throw new Error(`the browser cannot reach navvi's gateway at ${options.gatewayUrl}, so its requests cannot be held to the grant (${firstLine(error)})`);
+      throw new Error(`the browser cannot reach navvi's gateway at ${options.gatewayUrl}, so its requests cannot be held to the grant (${said(error)})`);
     });
     await showsCanary(page, options.loopbackCanaryUrl).catch((error: unknown) => {
-      throw new Error(`the browser sends loopback requests around navvi's gateway (${firstLine(error)})`);
+      throw new Error(`the browser sends loopback requests around navvi's gateway (${said(error)})`);
     });
-    const close = async (): Promise<BrowserFate> => {
-      await release();
-      return (await stillAnswers(endpoint)) ? "left running" : "unknown";
-    };
-    return drivePage(page, options, { browser: "chromium", close, socketNote: SOCKET_NOTE });
+    return drivePage(page, options, { browser: "chromium", close: release, socketNote: SOCKET_NOTE });
   } catch (error) {
-    await release();
-    throw new DriverError(`navvi did not attach to the browser at ${endpointName(endpoint)}, and nothing was opened: ${firstLine(error)}`);
+    const fate = await release();
+    throw new DriverError(`navvi did not attach to the browser at ${endpointName(endpoint)}, and nothing was opened: ${said(error)}`, fate);
   }
 }

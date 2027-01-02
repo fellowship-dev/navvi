@@ -58,13 +58,20 @@ and leaving it out is itself an answer.
   `navvi` (the browser failed, or the server stopped) or `provider` (an expiry).
 - `browser` says what became of the browser, and only what was confirmed:
   `ended` (it was the provider's to end, and the end was confirmed),
-  `left running` (it was not, navvi only let go of it, and it still answered
-  afterwards), `never started`, or `unknown` (the end could not be confirmed).
+  `left running` (it was not navvi's: navvi ended its own context and
+  connection without an error, and the same browser answered afterwards),
+  `never started` (navvi asked for a browser and none started), or `unknown`
+  (none of these could be confirmed, which includes an endpoint nothing
+  answered at).
 - A provider ends a browser only when it owns it. A browser navvi attached to
   is never ended by navvi.
+- `session` is an id the provider makes up. It is never the endpoint, which can
+  carry a key; messages name an endpoint by scheme, host and port only.
 
-The `navigate` tool returns the receipt as `receipt` in the result of `close`.
-A `close` with no session open has nothing to end and returns none.
+The `navigate` tool returns the receipt as `receipt` in the result of `close`,
+and in a read that is `blocked` because the browser failed, since navvi then
+ends the session itself. A `close` with no session open has nothing to end and
+returns none.
 
 ## Capabilities
 
@@ -74,8 +81,12 @@ reports what happened, so the answer describes the provider as it is today.
 
 | Capability | How the probe reads it | Answers |
 |---|---|---|
-| `reconnect` | It opens an empty tab with a made-up name over one DevTools connection, drops the connection, reconnects by session id and looks for the tab. | `yes`, `no` (the tab was gone), `unsupported` (no `reconnect` operation, or no endpoint) |
+| `reconnect` | It opens an empty tab with a made-up name over one DevTools connection, drops the connection, reconnects by session id, waits for that session to be ready and looks for the tab. | `yes`, `no` (the reconnect failed, the session did not become ready, or the tab was gone), `unsupported` (no `reconnect` operation, or no endpoint) |
 | `persistence` | It stores a cookie in one session, closes the session, and asks a second session for the cookie. | `yes`, `no` |
+
+A probe that could not look does not answer. When the page it reads the cookie
+from does not load, in either session, `probe()` fails and reports nothing: a
+failed read is not a `no`.
 
 What the probe reports for the two providers that exist, in CI on Linux and
 macOS ([`tests/provider.test.ts`](../tests/provider.test.ts)):
@@ -95,10 +106,11 @@ provider without it is refused. It is not moved to a provider that has it.
 
 ## Attaching to a browser navvi did not launch
 
-Given a DevTools endpoint, navvi reads through a browser it did not start, and
-the [origin grant and the four outcomes](../README.md#mcp-server) hold on it as
-they do on a browser navvi starts. navvi could not choose how that browser was
-started, so it attaches only when all of this is true, and otherwise reads
+Given a DevTools endpoint, navvi reads through a browser it did not start,
+under the same [origin grant and the same four outcomes](../README.md#mcp-server)
+as a browser it starts. What that rests on is said below, with what was
+observed and what is taken on trust. navvi could not choose how that browser
+was started, so it attaches only when all of this is true, and otherwise reads
 nothing and says which part failed:
 
 1. **A browser answers at the endpoint.** If none does, the read is `blocked`.
@@ -109,11 +121,26 @@ nothing and says which part failed:
    the gateway's own loopback address, which a browser that sends loopback
    requests direct cannot show. A browser on another machine cannot reach a
    gateway on this one, and fails here.
-3. **WebRTC is held to the proxy.** WebRTC does not use an HTTP proxy, and the
-   switches that hold it (`--webrtc-ip-handling-policy=disable_non_proxied_udp`
-   and `--force-webrtc-ip-handling-policy`) can only be given when a browser
+3. **The browser reports the switches that hold WebRTC to the proxy.** WebRTC
+   does not use an HTTP proxy, and the switches that hold it
+   (`--webrtc-ip-handling-policy=disable_non_proxied_udp` and
+   `--force-webrtc-ip-handling-policy`) can only be given when a browser
    starts. navvi reads the command line the browser reports and attaches only
-   when both are in force. A provider has to start its browser with them.
+   when both are in force. A provider has to start its browser with them. This
+   is read, not tried: navvi trusts what the browser reports about itself.
+
+**What was observed.** On made-up pages served over plain HTTP from loopback,
+with a Chromium started outside navvi, every client test of the launched
+browsers passes on the attached one
+([`tests/mcp.test.ts`](../tests/mcp.test.ts), on Linux and macOS): the same
+outcomes, and no request reaches an origin that was not granted, by address,
+link, redirect, picture, frame, `fetch`, WebSocket or service worker.
+
+**What was not.** No test page uses HTTPS and none sends WebRTC traffic, on an
+attached browser or a launched one. An attached Chromium is driven by
+Playwright, and a Chromium navvi starts by agent-browser, so for a page that
+sends the tab to another page the attached browser gives that page's status
+where the launched one cannot (the README says which driver does what).
 
 **Which browsers can be attached.** Chromium, and browsers that speak the
 DevTools protocol. Camoufox cannot: it is Firefox, which has no DevTools
@@ -127,6 +154,14 @@ requests outside navvi's context, and whatever the browser's starter can see.
 A remote browser sees every page it reads.
 
 ## Where each rule comes from
+
+The Pylot contract and its persistence rule are public:
+[provider contract](https://github.com/fellowship-dev/pylot-devboxes/blob/main/openwiki/decisions/0001-provider-contract.md),
+[persistence and resume](https://github.com/fellowship-dev/pylot-devboxes/blob/main/openwiki/decisions/0004-persistence.md),
+[comparison of its backends](https://github.com/fellowship-dev/pylot-devboxes/blob/main/openwiki/handbook/comparison.md).
+The counts below, and the two trials of January 1, 2027, are from the
+maintainers' operating records, which are not public; they are given as what
+led to each rule, and cannot be checked from this repository.
 
 | Rule | What happened |
 |---|---|

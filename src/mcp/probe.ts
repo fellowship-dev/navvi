@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { connectDevTools } from "./attach.js";
+import type { PageCapture } from "./driver.js";
 import { PROBE_TEXT, PROBE_URL } from "./gateway.js";
-import { ProviderError, type CloseCause, type LaunchRequest, type Provider } from "./provider.js";
+import { ProviderError, type CloseCause, type LaunchRequest, type Provider, type ProviderSession } from "./provider.js";
 
 /**
  * What a provider can do beyond reading a page, found out by trying it on live
@@ -9,12 +10,16 @@ import { ProviderError, type CloseCause, type LaunchRequest, type Provider } fro
  * reported as it is now.
  *
  * - `reconnect`: after the connection to a session drops, a new connection by
- *   the session's id finds the tab that was left there. `unsupported` when the
- *   provider has no `reconnect` operation or gives no DevTools endpoint; `no`
- *   when it has one and the tab was gone.
+ *   the session's id gives a session that is ready and finds the tab that was
+ *   left there. `unsupported` when the provider has no `reconnect` operation or
+ *   gives no DevTools endpoint; `no` when it has one and the reconnect failed,
+ *   the session did not become ready, or the tab was gone.
  * - `persistence`: what one session stored is there in the next. A cookie is
  *   stored in one session, the session is closed, and a second session is asked
  *   for it.
+ *
+ * A probe that could not look does not answer: when a probe page is not read,
+ * `probe` throws and no capability is reported.
  */
 export interface Capabilities {
   reconnect: "yes" | "no" | "unsupported";
@@ -23,10 +28,11 @@ export interface Capabilities {
 
 const PROBE: CloseCause = { by: "navvi", reason: "the capability probe was done" };
 
-/** The cookie the gateway's probe page says the browser sent. */
-function cookieSeen(text: string): string {
-  const at = text.indexOf(PROBE_TEXT);
-  return at < 0 ? "" : (text.slice(at + PROBE_TEXT.length).trim().split(/\s/)[0] ?? "");
+/** The cookie the gateway's probe page says the browser sent. Throws when the capture is not that page: a read that failed says nothing about the browser. */
+function cookieSeen(provider: Provider, capture: PageCapture): string {
+  const at = capture.text.indexOf(PROBE_TEXT);
+  if (capture.failure !== undefined || at < 0) throw new ProviderError(`${provider.name}: the probe's page was not read (${capture.failure ?? "its text was not in the answer"}), so persistence cannot be told`);
+  return capture.text.slice(at + PROBE_TEXT.length).trim().split(/\s/)[0] ?? "";
 }
 
 async function persistence(provider: Provider, request: LaunchRequest): Promise<Capabilities["persistence"]> {
@@ -34,15 +40,15 @@ async function persistence(provider: Provider, request: LaunchRequest): Promise<
   const first = await provider.launch(request);
   try {
     const driver = await first.ready();
-    await driver.read(`${PROBE_URL}?set=${marker}`);
+    cookieSeen(provider, await driver.read(`${PROBE_URL}?set=${marker}`));
     // A browser that does not keep a cookie inside one session would make every provider look the same.
-    if (cookieSeen((await driver.read(PROBE_URL)).text) !== marker) throw new ProviderError(`${provider.name}: the probe's cookie was not kept inside one session, so persistence cannot be told`);
+    if (cookieSeen(provider, await driver.read(PROBE_URL)) !== marker) throw new ProviderError(`${provider.name}: the probe's cookie was not kept inside one session, so persistence cannot be told`);
   } finally {
     await first.close(PROBE);
   }
   const second = await provider.launch(request);
   try {
-    return cookieSeen((await (await second.ready()).read(PROBE_URL)).text) === marker ? "yes" : "no";
+    return cookieSeen(provider, await (await second.ready()).read(PROBE_URL)) === marker ? "yes" : "no";
   } finally {
     await second.close(PROBE);
   }
@@ -79,9 +85,19 @@ async function reconnect(provider: Provider, request: LaunchRequest): Promise<Ca
     if (session.endpoint === null) return "unsupported";
     await session.ready();
     if (!(await tabs(session.endpoint, { open: marker })).includes(marker)) throw new ProviderError(`${provider.name}: the probe's tab was not there on the connection that opened it, so reconnect cannot be told`);
-    const again = await provider.reconnect(session.id, request);
+    let again: ProviderSession;
     try {
-      return again.endpoint !== null && (await tabs(again.endpoint, { shut: marker })).includes(marker) ? "yes" : "no";
+      again = await provider.reconnect(session.id, request);
+    } catch {
+      return "no";
+    }
+    try {
+      // Reconnected means a session that is ready, not one that was handed back.
+      const ready = await again.ready().then(
+        () => true,
+        () => false,
+      );
+      return ready && again.endpoint !== null && (await tabs(again.endpoint, { shut: marker })).includes(marker) ? "yes" : "no";
     } finally {
       if (again !== session) await again.close(PROBE);
     }

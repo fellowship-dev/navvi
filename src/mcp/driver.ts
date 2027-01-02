@@ -40,14 +40,22 @@ export interface PageDriver {
  * What became of a browser when its session was closed. `ended`: the browser
  * was navvi's to end and it confirmed the end. `left running`: the browser was
  * not navvi's, navvi only let go of it, and it still answered afterwards.
- * `never started`: there was no browser to end. `unknown`: the end could not be
- * confirmed.
+ * `never started`: navvi asked for a browser and none started. `unknown`: what
+ * became of it could not be confirmed.
  */
 export type BrowserFate = "ended" | "left running" | "never started" | "unknown";
 
-/** A driver could not start or reach its browser. The message is written for the person running the server. */
+/**
+ * A driver could not start or reach its browser. The message is written for
+ * the person running the server. `browser` is what became of the browser the
+ * driver was starting, as far as the driver could confirm it; the close receipt
+ * repeats it.
+ */
 export class DriverError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly browser: BrowserFate = "unknown",
+  ) {
     super(message);
     this.name = "DriverError";
   }

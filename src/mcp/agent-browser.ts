@@ -110,7 +110,7 @@ function text(value: unknown): string {
 
 export async function startAgentBrowser(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
   const executable = chromiumExecutablePath();
-  if (!executable || !existsSync(executable)) throw new DriverError(browserNotDownloadedMessage("chromium", pins));
+  if (!executable || !existsSync(executable)) throw new DriverError(browserNotDownloadedMessage("chromium", pins), "never started");
   const cli = join(dirname(createRequire(import.meta.url).resolve("agent-browser/package.json")), "bin", "agent-browser.js");
   // agent-browser keeps a socket under its home, and a socket path has about a hundred bytes: on macOS the
   // temporary directory alone takes half of them. The home is this server's own, so a short fixed name is unique.
@@ -169,12 +169,12 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
 
   // The browser must show the page only the gateway serves before it is given anything else.
   const canary = await one(["open", CANARY_URL]).catch(async (error: unknown) => {
-    await close();
-    throw error;
+    const fate = await close();
+    throw error instanceof DriverError ? new DriverError(error.message, fate) : error;
   });
   if (!canary.success || text(record(canary.data).title) !== CANARY_TITLE) {
-    await close();
-    throw new DriverError(`Chromium did not start behind the gateway, so nothing was opened: ${canary.error ?? "the gateway's page did not load"}`);
+    const fate = await close();
+    throw new DriverError(`Chromium did not start behind the gateway, so nothing was opened: ${canary.error ?? "the gateway's page did not load"}`, fate);
   }
 
   /** The requests agent-browser recorded since they were last cleared. */

@@ -3,8 +3,8 @@ import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { browserPins } from "../bin/cli.js";
 import { defaultBrowser } from "../src/input/schema.js";
-import { webRtcNotHeld } from "../src/mcp/attach.js";
-import type { PageDriver } from "../src/mcp/driver.js";
+import { endpointName, webRtcNotHeld, withoutAddressDetails } from "../src/mcp/attach.js";
+import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { CANARY_TITLE, PROBE_TEXT, PROBE_URL, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { parseGrant } from "../src/mcp/grant.js";
 import { builtInProviders, launchRequest, runMcp } from "../src/mcp/index.js";
@@ -12,7 +12,7 @@ import { localProcess } from "../src/mcp/local-process.js";
 import type { NavigateResult } from "../src/mcp/navigator.js";
 import { probe } from "../src/mcp/probe.js";
 import { chooseProvider, ProviderError, sessionOf, type Provider } from "../src/mcp/provider.js";
-import { cli, connectTestRemote, deadOrigin, FALLBACK_SEEN, html, listen, startRemoteChromium, TEST_REMOTE, testRemote, type RemoteChromium, type Site } from "./mcp-helpers.js";
+import { cli, connectTestRemote, deadOrigin, FALLBACK_SEEN, html, listen, madeUpPages, startRemoteChromium, TEST_REMOTE, testRemote, type RemoteChromium, type Site } from "./mcp-helpers.js";
 
 /**
  * The provider contract of `docs/providers.md`, from the outside: naming a
@@ -96,7 +96,13 @@ describe("the close receipt", () => {
       throw new Error("the browser did not answer");
     });
     expect((await sessionOf({ ...facts, starting: Promise.resolve(failing) }).close({ by: "caller", reason: "r" })).browser).toBe("unknown");
-    expect((await sessionOf({ ...facts, starting: Promise.reject(new Error("no browser")) }).close({ by: "navvi", reason: "r" })).browser).toBe("never started");
+    // A start that failed: the receipt repeats what the driver could confirm, and says unknown when it confirmed nothing.
+    const fate = async (failure: Error) => (await sessionOf({ ...facts, starting: Promise.reject(failure) }).close({ by: "navvi", reason: "r" })).browser;
+    expect(await fate(new DriverError("the browser is not downloaded", "never started"))).toBe("never started");
+    expect(await fate(new DriverError("it started, did not show the gateway's page and was ended", "ended"))).toBe("ended");
+    expect(await fate(new DriverError("it was not navvi's and was left as it was", "left running"))).toBe("left running");
+    expect(await fate(new DriverError("nothing answered"))).toBe("unknown");
+    expect(await fate(new Error("something else went wrong"))).toBe("unknown");
   });
 
   it("ends a session once: a second close answers with the first receipt", async () => {
@@ -177,6 +183,15 @@ describe("what holds WebRTC to the proxy", () => {
   });
 });
 
+describe("an endpoint in a message", () => {
+  it("is cut to scheme, host and port, because its path or its query can carry a key", () => {
+    expect(endpointName("wss://browser.example:9222/devtools/browser/abc?token=sekret")).toBe("wss://browser.example:9222");
+    expect(endpointName("not a url")).toBe("an address that is not a URL");
+    const message = 'connect failed: "ws://127.0.0.1:9222/devtools/browser/abc?token=sekret" (see https://browser.example/session/9f?key=sekret).';
+    expect(withoutAddressDetails(message)).toBe('connect failed: "ws://127.0.0.1:9222" (see https://browser.example).');
+  });
+});
+
 describe("a Chromium navvi did not launch, attached by its DevTools endpoint", () => {
   let outsider: Site;
   let site: Site;
@@ -187,23 +202,7 @@ describe("a Chromium navvi did not launch, attached by its DevTools endpoint", (
 
   beforeAll(async () => {
     outsider = await listen((_req, res) => res.end("outside"));
-    site = await listen((req, res) => {
-      const send = (status: number, body: string, headers: Record<string, string> = {}) => res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers }).end(body);
-      switch (req.url) {
-        case "/":
-          return send(200, html("Lighthouse Log", `<h1>Lighthouse Log</h1><p>The lamp was lit at dusk.</p><a href="/keeper">Keeper</a> <a href="${outsider.origin}/elsewhere">Elsewhere</a>`));
-        case "/keeper":
-          return send(200, html("Keeper", "<h1>Keeper</h1><p>Forty steps to the gallery.</p>"));
-        case "/leaves":
-          return send(302, "", { location: `${outsider.origin}/landed` });
-        case "/embeds":
-          return send(200, html("Borrowed parts", `<h1>Borrowed parts</h1><p>This page asks another origin for things.</p>
-            <img src="${outsider.origin}/picture.png" alt=""><iframe src="${outsider.origin}/frame"></iframe>
-            <script>fetch("${outsider.origin}/data").catch(() => {}); try { new WebSocket("${outsider.origin.replace("http", "ws")}/socket"); } catch {}</script>`));
-        default:
-          return send(404, html("Not found", "<h1>Not found</h1>"));
-      }
-    });
+    site = await listen(madeUpPages(() => outsider));
     remote = await startRemoteChromium();
     ({ client, stderr } = await connectTestRemote({ endpoint: remote.endpoint, origins: [site.origin] }));
     navigate = navigateWith(client);
@@ -218,17 +217,18 @@ describe("a Chromium navvi did not launch, attached by its DevTools endpoint", (
 
   it("reads a made-up page through the browser it was given", async () => {
     const page = await navigate({ operation: "read", url: `${site.origin}/` });
-    expect(page, stderr()).toMatchObject({ outcome: "complete", source: `${site.origin}/`, status: 200, title: "Lighthouse Log", browser: "chromium", driver: "playwright" });
-    expect(page.text).toContain("The lamp was lit at dusk.");
-    expect(page.links).toEqual([
-      { ref: expect.stringMatching(/^p\d+-l1$/), text: "Keeper", url: `${site.origin}/keeper`, granted: true },
-      { ref: expect.stringMatching(/^p\d+-l2$/), text: "Elsewhere", url: `${outsider.origin}/elsewhere`, granted: false },
+    expect(page, stderr()).toMatchObject({ outcome: "complete", source: `${site.origin}/`, status: 200, title: "Harbour Notes", browser: "chromium", driver: "playwright" });
+    expect(page.text).toContain("The ferry leaves at seven.");
+    expect(page.links!.map((link) => [link.text, link.url, link.granted])).toEqual([
+      ["Tide table", `${site.origin}/tides`, true],
+      ["Elsewhere", `${outsider.origin}/elsewhere`, false],
+      ["Leaves", `${site.origin}/leaves`, true],
     ]);
     const followed = await navigate({ operation: "follow", ref: page.links![0]!.ref });
-    expect(followed).toMatchObject({ outcome: "complete", title: "Keeper" });
+    expect(followed).toMatchObject({ outcome: "complete", title: "Tide table" });
   });
 
-  it("holds the attached browser to the grant: by address, by link, by redirect and for everything a page asks for", async () => {
+  it("holds the attached browser to the grant: by address, by link and by redirect", async () => {
     const byAddress = await navigate({ operation: "read", url: `${outsider.origin}/direct` });
     expect(byAddress).toMatchObject({ outcome: "denied", reason: `${outsider.origin} is not a granted origin` });
     const page = await navigate({ operation: "read", url: `${site.origin}/` });
@@ -237,20 +237,30 @@ describe("a Chromium navvi did not launch, attached by its DevTools endpoint", (
     const redirected = await navigate({ operation: "read", url: `${site.origin}/leaves` });
     expect(redirected).toMatchObject({ outcome: "denied", reason: expect.stringContaining(`${outsider.origin}, which is not a granted origin`) });
     expect(redirected.text).toBeUndefined();
-    // A picture, a frame, a fetch and a WebSocket to the other origin: the page is read, and is not whole.
-    const embeds = await navigate({ operation: "read", url: `${site.origin}/embeds` });
-    expect(embeds).toMatchObject({ outcome: "partial", title: "Borrowed parts", refused: [outsider.origin], granted: [site.origin] });
-    expect(embeds.reason).toContain("outside the grant");
     // Not one request reached the origin that was not granted.
     expect(outsider.seen).toEqual([]);
   });
 
+  // One page per kind of request, so a kind the browser stopped reporting cannot hide behind another.
+  it.each([
+    ["a picture", "/sub-img", "Picture"],
+    ["a frame", "/sub-frame", "Frame"],
+    ["a fetch", "/sub-fetch", "Fetch"],
+    ["a WebSocket", "/sub-ws", "Socket"],
+    ["all four at once", "/embeds", "Borrowed parts"],
+  ])("reads a page that asks the other origin for %s as partial, and nothing reaches that origin", async (_what, path, title) => {
+    const page = await navigate({ operation: "read", url: `${site.origin}${path}` });
+    expect(page).toMatchObject({ outcome: "partial", title, refused: [outsider.origin], granted: [site.origin] });
+    expect(page.reason).toContain("outside the grant");
+    expect(outsider.seen).toEqual([]);
+  });
+
   it("answers a close with a receipt, and leaves the browser it does not own running", async () => {
-    await navigate({ operation: "read", url: `${site.origin}/keeper` });
+    await navigate({ operation: "read", url: `${site.origin}/tides` });
     const before = Date.now();
     const closed = await navigate({ operation: "close" });
-    expect(closed).toMatchObject({ outcome: "complete", source: `${site.origin}/keeper` });
-    expect(closed.receipt).toEqual({ provider: TEST_REMOTE, account: "fixture", session: remote.endpoint, endedBy: "caller", reason: "the caller asked to close", closedAt: expect.any(String), browser: "left running" });
+    expect(closed).toMatchObject({ outcome: "complete", source: `${site.origin}/tides` });
+    expect(closed.receipt).toEqual({ provider: TEST_REMOTE, account: "fixture", session: expect.stringMatching(/^test-remote-[0-9a-f-]{36}$/), endedBy: "caller", reason: "the caller asked to close", closedAt: expect.any(String), browser: "left running" });
     expect(Date.parse(closed.receipt!.closedAt)).toBeGreaterThanOrEqual(before);
     expect(Date.parse(closed.receipt!.closedAt)).toBeLessThanOrEqual(Date.now());
     // The process is there and answers on its DevTools port, with the tab it started with and none of navvi's.
@@ -258,7 +268,7 @@ describe("a Chromium navvi did not launch, attached by its DevTools endpoint", (
     const tabs = (await (await fetch(`${remote.endpoint}/json/list`)).json()) as Array<{ type: string; url: string }>;
     expect(tabs.filter((tab) => tab.type === "page").map((tab) => tab.url)).toEqual(["about:blank"]);
     // And the next read attaches to it again.
-    expect(await navigate({ operation: "read", url: `${site.origin}/keeper` })).toMatchObject({ outcome: "complete", title: "Keeper" });
+    expect(await navigate({ operation: "read", url: `${site.origin}/tides` })).toMatchObject({ outcome: "complete", title: "Tide table" });
     expect(stderr()).not.toContain(FALLBACK_SEEN);
   });
 });
@@ -271,15 +281,21 @@ describe("a provider that cannot be reached or cannot be held", () => {
   afterAll(() => site.close());
 
   it("fails the read when nothing answers at the endpoint, and starts no local browser in its place", async () => {
-    const endpoint = await deadOrigin();
+    const dead = await deadOrigin();
+    // An endpoint as a hosted provider might give it, with a key in it.
+    const endpoint = `${dead}/devtools/browser/abc?token=sekret`;
     const { client, stderr } = await connectTestRemote({ endpoint, origins: [site.origin] });
     try {
       const navigate = navigateWith(client);
       for (let read = 1; read <= 2; read++) {
         const page = await navigate({ operation: "read", url: `${site.origin}/` });
         expect(page).toMatchObject({ outcome: "blocked", source: `${site.origin}/` });
-        expect(page.reason).toContain(`no browser answered at the DevTools endpoint ${endpoint}, and no other browser was started in its place`);
+        expect(page.reason).toContain(`no browser answered at the DevTools endpoint ${dead}, and no other browser was started in its place`);
         expect(page.text).toBeUndefined();
+        // navvi ended the session it could not use, and does not claim to know what became of a browser it never reached.
+        expect(page.receipt).toMatchObject({ provider: TEST_REMOTE, account: "fixture", endedBy: "navvi", reason: page.reason, browser: "unknown" });
+        // Nothing of the endpoint but its host and port is in the result or in what the server wrote.
+        expect(JSON.stringify(page) + stderr()).not.toMatch(/sekret|devtools\/browser\/abc/);
       }
       // The server had a local-process to fall back to, and never asked it.
       expect(stderr()).not.toContain(FALLBACK_SEEN);
@@ -299,8 +315,9 @@ describe("a provider that cannot be reached or cannot be held", () => {
       expect(page.reason).toContain("navvi did not attach to the browser");
       expect(page.reason).toContain("--webrtc-ip-handling-policy=disable_non_proxied_udp");
       expect(site.seen).toEqual([]);
-      // Refusing to attach is not ending the browser.
+      // Refusing to attach is not ending the browser, and the receipt says so.
       expect(loose.alive()).toBe(true);
+      expect(page.receipt).toMatchObject({ endedBy: "navvi", browser: "left running" });
     } finally {
       await client.close();
       await loose.stop();
@@ -345,38 +362,67 @@ describe("the capability probe", () => {
     }, 180_000);
 
     it("reports no when a provider's reconnect does not find the tab that was left", async () => {
-      expect((await probe(testRemote(remote.endpoint, other.endpoint), request())).reconnect).toBe("no");
+      expect((await probe(testRemote(remote.endpoint, { reconnectTo: other.endpoint }), request())).reconnect).toBe("no");
     }, 180_000);
+
+    it("reports no when the reconnected session does not become ready, though the tab is there", async () => {
+      expect((await probe(testRemote(remote.endpoint, { reconnectNeverReady: true }), request())).reconnect).toBe("no");
+    }, 180_000);
+
+    it("reconnects by the id of a session the provider launched, and by no other", async () => {
+      const provider = testRemote(remote.endpoint);
+      await expect(provider.reconnect!("test-remote-made-up", request())).rejects.toThrow(/has no session/);
+    });
   });
 
-  it("reports yes when a provider keeps what a session stored, and refuses to report when a cookie is not kept at all", async () => {
-    const request = launchRequest(gateway, grant, { browser: "chromium", account: null, headed: false });
-    /** A provider whose sessions share one cookie jar, or have none. */
-    const keeping = (jar: { cookie: string } | null): Provider => ({
-      name: "keeping",
-      account: "none",
-      browsers: ["chromium"],
-      launch: async () =>
-        sessionOf({
-          id: "k",
-          provider: "keeping",
-          account: null,
-          endpoint: null,
-          expiry: { idleMs: null, leaseMs: null },
-          starting: Promise.resolve<PageDriver>({
-            browser: "chromium",
-            name: "playwright",
-            async read(url) {
-              const sent = jar?.cookie ?? "none";
-              const marker = new URL(url).searchParams.get("set");
-              if (jar !== null && marker !== null) jar.cookie = marker;
-              return { url, status: 200, title: "navvi probe", text: `${PROBE_TEXT}${sent}`, links: [], requests: [url] };
-            },
-            close: async () => "ended",
-          }),
-        }),
+  describe("on a provider made up here", () => {
+    const request = () => launchRequest(gateway, grant, { browser: "chromium", account: null, headed: false });
+    const probePage = (url: string, sent: string): PageCapture => ({ url, status: 200, title: "navvi probe", text: `${PROBE_TEXT}${sent}`, links: [], requests: [url] });
+    /** A provider whose sessions answer with `read`, which is told how many sessions came before. */
+    const made = (read: (url: string, session: number) => PageCapture): Provider => {
+      let sessions = 0;
+      return {
+        name: "made-up",
+        account: "none",
+        browsers: ["chromium"],
+        launch: async () => {
+          const session = (sessions += 1);
+          const driver: PageDriver = { browser: "chromium", name: "playwright", read: async (url) => read(url, session), close: async () => "ended" };
+          return sessionOf({ id: `m-${session}`, provider: "made-up", account: null, endpoint: null, expiry: { idleMs: null, leaseMs: null }, starting: Promise.resolve(driver) });
+        },
+      };
+    };
+    /** Sessions that share one cookie jar, or each have their own. */
+    const jars = (shared: boolean) => {
+      const kept = new Map<number, string>();
+      return made((url, session) => {
+        const jar = shared ? 0 : session;
+        const sent = kept.get(jar) ?? "none";
+        const marker = new URL(url).searchParams.get("set");
+        if (marker !== null) kept.set(jar, marker);
+        return probePage(url, sent);
+      });
+    };
+
+    it("reports yes when a provider keeps what a session stored, and no when it does not", async () => {
+      expect(await probe(jars(true), request())).toEqual({ reconnect: "unsupported", persistence: "yes" });
+      expect(await probe(jars(false), request())).toEqual({ reconnect: "unsupported", persistence: "no" });
     });
-    expect(await probe(keeping({ cookie: "none" }), request)).toEqual({ reconnect: "unsupported", persistence: "yes" });
-    await expect(probe(keeping(null), request)).rejects.toThrow(/was not kept inside one session/);
+
+    it("does not answer when it could not look", async () => {
+      // A cookie that is not kept inside one session.
+      await expect(probe(made((url) => probePage(url, "none")), request())).rejects.toThrow(/was not kept inside one session/);
+      // A second session whose page did not load, or loaded as something else: that is not a no.
+      let marker = "";
+      const remembering = (answer: (url: string) => PageCapture): Provider =>
+        made((url, session) => {
+          if (session > 1) return answer(url);
+          const set = new URL(url).searchParams.get("set");
+          if (set !== null) marker = set;
+          return probePage(url, set !== null ? "none" : marker);
+        });
+      await expect(probe(remembering((url) => ({ url, status: null, failure: "the page did not load", title: "", text: "", links: [], requests: [url] })), request())).rejects.toThrow(/the probe's page was not read \(the page did not load\)/);
+      await expect(probe(remembering((url) => ({ url, status: 200, title: "Sign in", text: "Please sign in.", links: [], requests: [url] })), request())).rejects.toThrow(/the probe's page was not read/);
+    });
   });
 });

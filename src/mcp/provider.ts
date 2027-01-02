@@ -1,5 +1,5 @@
 import type { BrowserName } from "../input/schema.js";
-import type { BrowserFate, DriverOptions, PageDriver } from "./driver.js";
+import { DriverError, type BrowserFate, type DriverOptions, type PageDriver } from "./driver.js";
 
 /**
  * The provider contract in types. `docs/providers.md` is the same contract in
@@ -125,8 +125,9 @@ export function sessionOf(spec: { id: string; provider: string; account: string 
         try {
           const driver = await starting;
           browser = await driver.close().catch((): BrowserFate => "unknown");
-        } catch {
-          browser = "never started";
+        } catch (error) {
+          // The start failed. A browser may have been started and ended on the way, or left as it was: only the driver knows.
+          browser = error instanceof DriverError ? error.browser : "unknown";
         }
         return { provider: facts.provider, account: facts.account, session: facts.id, endedBy: cause.by, reason: cause.reason, closedAt: new Date().toISOString(), browser };
       })()),

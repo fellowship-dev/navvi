@@ -62,7 +62,7 @@ export interface NavigateResult {
   granted?: string[];
   browser?: BrowserName;
   driver?: PageDriver["name"];
-  /** Given by `close` when a browser session was open: who ended it, when, why, and what became of the browser. */
+  /** Given when a browser session was ended: by `close`, and by a read that is `blocked` because the browser failed. Who ended it, when, why, and what became of the browser. */
   receipt?: CloseReceipt;
 }
 
@@ -156,9 +156,10 @@ export class Navigator {
     } catch (error) {
       await watch?.settle().catch(() => undefined);
       const said = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
-      // A driver that threw is in an unknown state: end it, and let the next read start a clean one.
-      await this.close({ by: "navvi", reason: `the browser failed: ${said}` }).catch(() => undefined);
-      return { outcome: "blocked", source, reason: error instanceof DriverError ? said : `the browser failed: ${said}` };
+      const reason = error instanceof DriverError ? said : `the browser failed: ${said}`;
+      // A driver that threw is in an unknown state: end its session, and let the next read ask for a clean one.
+      const receipt = await this.close({ by: "navvi", reason }).catch(() => undefined);
+      return { outcome: "blocked", source, reason, ...(receipt !== undefined ? { receipt } : {}) };
     }
     // Waits for every request the gateway received during the read to be decided.
     const unreached = (await watch?.settle()) ?? [];

@@ -63,7 +63,7 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   try {
     launched = await launch({ browser: "camoufox", headed: options.headed, proxyUrl: options.gatewayUrl, proxyOnly: true });
   } catch (error) {
-    throw new DriverError(missingBrowserMessage(error, pins) ?? `Camoufox did not start: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+    throw new DriverError(missingBrowserMessage(error, pins) ?? `Camoufox did not start: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, "never started");
   }
   let page: Page;
   try {
@@ -71,8 +71,11 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     // The browser must show the page only the gateway serves before it is given anything else.
     await showsCanary(page, CANARY_URL);
   } catch (error) {
-    await launched.close().catch(() => undefined);
-    throw new DriverError(`Camoufox did not start behind the gateway, so nothing was opened: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+    const fate = await launched.close().then(
+      (): BrowserFate => "ended",
+      (): BrowserFate => "unknown",
+    );
+    throw new DriverError(`Camoufox did not start behind the gateway, so nothing was opened: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, fate);
   }
   return drivePage(page, options, {
     browser: "camoufox",
