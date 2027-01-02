@@ -115,6 +115,11 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
         return send(500, html("Broken", "<h1>It broke</h1>"));
       case "/based":
         return send(200, html("Based", '<h1>Based</h1><a href="page">Relative to the base</a>').replace("<head>", '<head><base href="/deep/">'));
+      case "/manual":
+        // 48,000 characters: the one sentence worth reading starts at 45,000.
+        return send(200, html("Manual", `<p>${"tide ".repeat(9_000)}The spare key hangs behind the chart. ${"tide ".repeat(600).slice(0, 2_962).trim()}</p><a href="/tides">Tide table</a>`));
+      case "/endless":
+        return send(200, html("Endless", `<p>${"x".repeat(450_000)}</p>`));
       case "/long":
         return send(200, html("Long", `<p>${"tides".repeat(4_050)}</p>`));
       case "/sub-ws":
