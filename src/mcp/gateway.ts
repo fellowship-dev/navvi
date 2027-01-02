@@ -61,6 +61,10 @@ export interface Gateway {
    * or after `QUIET_LIMIT_MS`. A driver waits for it between a page's load and
    * taking its text, so what a page asks for as it loads has been asked, and
    * reported by the browser, before the page is judged.
+   *
+   * What reached the gateway's port while this process stood still is read
+   * first, and counts as new. Past the limit it is read too, and then the wait
+   * ends.
    */
   quiet(): Promise<void>;
   close(): Promise<void>;
@@ -92,6 +96,8 @@ export const RESOLVE_TIMEOUT_MS = 10_000;
 export const QUIET_MS = 500;
 /** How long a page that keeps asking can hold its own read. */
 export const QUIET_LIMIT_MS = 3_000;
+/** Past that limit, how many times the sockets are read while each time brings something: a page that never stops asking must not hold its read. */
+export const QUIET_LIMIT_TURNS = 100;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
@@ -114,9 +120,14 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
   let current: { hosts: Set<string>; pending: Set<Promise<Verdict>> } | undefined;
-  /** When the last request arrived, and how many are waiting for their decision. */
+  /** How many connections and requests have arrived, when the last one did, and how many requests are waiting for their decision. */
+  let arrivals = 0;
   let lastArrival = 0;
   let deciding = 0;
+  const arrived = () => {
+    arrivals += 1;
+    lastArrival = Date.now();
+  };
   /** Known once the port is; nothing is served before that. */
   let loopbackCanaryUrl = "";
 
@@ -163,7 +174,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     const refuse = (status: number) => {
       res.writeHead(status, { "content-length": "0", connection: "close" }).end();
     };
-    lastArrival = Date.now();
+    arrived();
     void (async () => {
       let url: URL;
       try {
@@ -213,7 +224,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       client.end(`HTTP/1.1 ${status} ${text}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n`);
     };
     client.on("error", () => client.destroy());
-    lastArrival = Date.now();
+    arrived();
     void (async () => {
       let target: URL;
       try {
@@ -279,6 +290,8 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   });
 
   server.on("connection", (socket) => {
+    // Its request is read a turn of the event loop later, at the earliest.
+    arrived();
     sockets.add(socket);
     socket.on("close", () => sockets.delete(socket));
   });
@@ -306,13 +319,22 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     },
     quiet: async () => {
       const called = Date.now();
+      let turnsPastLimit = 0;
       for (;;) {
         const now = Date.now();
         // While a request waits for its decision the browser is not done asking.
         const quietAt = (deciding > 0 ? now : Math.max(lastArrival, called)) + quietMs;
         const wait = Math.min(quietAt, called + quietLimitMs) - now;
-        if (wait <= 0) return;
-        await new Promise((done) => setTimeout(done, wait));
+        if (wait > 0) {
+          await new Promise((done) => setTimeout(done, wait));
+          continue;
+        }
+        // The clock alone does not say it: when this process stood still, the timer runs before the sockets are read.
+        // They are read between here and the next `setImmediate`; only when that brought nothing is the browser quiet.
+        const before = arrivals;
+        await new Promise((done) => setImmediate(done));
+        if (arrivals === before) return;
+        if (Date.now() - called >= quietLimitMs && ++turnsPastLimit >= QUIET_LIMIT_TURNS) return;
       }
     },
     close: () =>
