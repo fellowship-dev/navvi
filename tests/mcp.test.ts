@@ -433,6 +433,33 @@ describe("the gateway", () => {
       expect(server?.keepAliveTimeout).toBe(0);
     });
 
+    it("reads a request on a connection that was opened in advance, longer ago than Node waits for one", async () => {
+      // Node looks every 30 seconds for connections whose headers have not come within a minute, or whose request has not
+      // within five, and closes them; one that has sent nothing yet is among them. Here it looks every second and waits
+      // 100 ms, so its look comes due while the process stands still for longer than that.
+      const create = http.createServer;
+      const short: http.ServerOptions = { connectionsCheckingInterval: 1_000, headersTimeout: 100, requestTimeout: 100 };
+      let server: http.Server | undefined;
+      const spy = vi.spyOn(http, "createServer").mockImplementationOnce(((listener: http.RequestListener) => (server = create(short, listener))) as typeof http.createServer);
+      onTestFinished(() => spy.mockRestore());
+      const { stood, order, quiet, urls } = await still();
+      const taken = new Promise((done) => server?.once("connection", done));
+      const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
+      onTestFinished(() => void socket.destroy());
+      await Promise.all([taken, new Promise((done, failed) => socket.once("connect", done).once("error", failed))]);
+      await outOfCallback();
+      standStill(stood, urls.slice(0, 1), socket, 1_500);
+      vi.advanceTimersByTime(200);
+      await turns();
+      expect(order).toEqual(["one"]);
+      vi.advanceTimersByTime(200);
+      await quiet;
+      expect(order).toEqual(["one", "quiet"]);
+      // Neither at all: a longer one would be the same fault on a connection that was opened earlier.
+      expect(server?.headersTimeout).toBe(0);
+      expect(server?.requestTimeout).toBe(0);
+    });
+
     it("counts a connection that was waiting, before its request has come", async () => {
       const { stood, order, quiet } = await still();
       standStill(stood, [""]);
