@@ -477,12 +477,13 @@ async function mcp(args: CliArgs, io: CliIo): Promise<number> {
     io.stderr.write("navvi: navvi mcp speaks over stdin and stdout, and this host has no stdin.\n");
     return EXIT.configuration;
   }
-  const { GrantError, runMcp } = await import("../src/mcp/index.js");
+  const { GrantError, ProviderError, runMcp } = await import("../src/mcp/index.js");
   try {
     await runMcp({
       allowOrigins: command.allowOrigins,
       allowPrivateHosts: command.allowPrivateHosts,
       browser: command.browser ?? defaultBrowser(io.env),
+      provider: command.provider,
       headed: command.headed,
       version: packageVersion(),
       pins: browserPins(),
@@ -492,7 +493,7 @@ async function mcp(args: CliArgs, io: CliIo): Promise<number> {
     });
     return EXIT.ok;
   } catch (error) {
-    if (error instanceof GrantError) {
+    if (error instanceof GrantError || error instanceof ProviderError) {
       io.stderr.write(`navvi: ${error.message}\n`);
       return EXIT.configuration;
     }

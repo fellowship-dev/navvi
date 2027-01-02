@@ -69,6 +69,7 @@ jobs:
   mcp:
     # `navvi mcp` through a real MCP client, with each browser: the tool list, a
     # read, a followed link, and an origin that was not granted and must see no request.
+    # Then the provider contract, and the same client tests on a Chromium the server did not launch.
     name: MCP server (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -112,6 +113,21 @@ jobs:
         env:
           NAVVI_BROWSER: camoufox
         run: npx vitest run tests/mcp.test.ts
+      - name: Provider contract, attach seam and capability probe (local-process with Chromium)
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_BROWSER: chromium
+        run: npx vitest run tests/provider.test.ts
+      - name: Provider contract, attach seam and capability probe (local-process with Camoufox)
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_BROWSER: camoufox
+        run: npx vitest run tests/provider.test.ts
+      - name: MCP server on a Chromium it did not launch, attached by its DevTools endpoint
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_TEST_PROVIDER: test-remote
+        run: npx vitest run tests/mcp.test.ts -t "through an MCP client"
   push-actor:
     # The beta build on Apify follows every green main; `latest` stays a manual promote.
     # Needs the APIFY_TOKEN repository secret; without it the job is skipped, not failed.

@@ -1,7 +1,8 @@
 import type { Page, Request } from "playwright";
 import { launch, type LaunchedBrowser } from "../browser/launch.js";
 import { missingBrowserMessage, type BrowserPins } from "../browser/relaunch.js";
-import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
+import type { BrowserName } from "../input/schema.js";
+import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
 import { parsePageContent, READ_PAGE, withoutFragment, type PageContent } from "./page.js";
@@ -51,25 +52,67 @@ export async function openWithRetry(open: () => Promise<Opened["response"]>): Pr
   return { response: null, failure };
 }
 
+/** Opens a page only the gateway serves; throws when the browser does not show it. */
+export async function showsCanary(page: Page, url: string): Promise<void> {
+  await page.goto(url, { timeout: NAVIGATION_TIMEOUT_MS });
+  if ((await page.title()) !== CANARY_TITLE) throw new Error("the gateway's page did not load");
+}
+
 export async function startPlaywright(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
   let launched: LaunchedBrowser;
   try {
     launched = await launch({ browser: "camoufox", headed: options.headed, proxyUrl: options.gatewayUrl, proxyOnly: true });
   } catch (error) {
-    throw new DriverError(missingBrowserMessage(error, pins) ?? `Camoufox did not start: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+    // A browser that is not downloaded never started. Any other failure can come after Firefox was running, so nothing is claimed.
+    const missing = missingBrowserMessage(error, pins);
+    if (missing !== undefined && missing !== null) throw new DriverError(missing, "never started");
+    throw new DriverError(`Camoufox did not start: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, "unknown");
   }
   let page: Page;
   try {
     page = await launched.context.newPage();
     // The browser must show the page only the gateway serves before it is given anything else.
-    await page.goto(CANARY_URL, { timeout: NAVIGATION_TIMEOUT_MS });
-    if ((await page.title()) !== CANARY_TITLE) throw new Error("the gateway's page did not load");
+    await showsCanary(page, CANARY_URL);
   } catch (error) {
-    await launched.close().catch(() => undefined);
-    throw new DriverError(`Camoufox did not start behind the gateway, so nothing was opened: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
+    const fate = await launched.close().then(
+      (): BrowserFate => "ended",
+      (): BrowserFate => "unknown",
+    );
+    throw new DriverError(`Camoufox did not start behind the gateway, so nothing was opened: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, fate);
   }
+  return drivePage(page, options, {
+    browser: "camoufox",
+    close: async () => {
+      await launched.close();
+      return "ended";
+    },
+  });
+}
 
+/** How long a Chromium tab may take to show what the read before left it going to. */
+const TAB_SETTLE_TIMEOUT_MS = 5_000;
+
+export interface DrivenTab {
+  browser: BrowserName;
+  /** Whatever ends this driver's use of the browser. */
+  close: () => Promise<BrowserFate>;
+  /**
+   * The start of the console lines a script of the driver's own writes for each WebSocket a page opens, when the
+   * context has such a script. Chromium does not report a WebSocket whose connection the gateway refused.
+   */
+  socketNote?: string;
+}
+
+/**
+ * Reads pages in one tab that already shows the gateway's page. The browser
+ * behind it is Camoufox that `startPlaywright` launched, or a Chromium that
+ * `attach.ts` connected to; `close` is whatever ends this driver's use of it.
+ */
+export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): PageDriver {
+  const { browser, close, socketNote } = tab;
   const requests: string[] = [];
+  /** The last address the tab was sent to that it has not shown yet. */
+  let awaited: Request | undefined;
   let lastDocument: string | undefined;
   /** The documents the tab itself was sent to during the current attempt, redirects included. */
   const documents: string[] = [];
@@ -84,14 +127,23 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   /** The tab has shown something newer than the page that sent it on, and a load has finished since. */
   let arrived = false;
   page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) commits += 1;
+    if (frame !== page.mainFrame()) return;
+    commits += 1;
+    awaited = undefined;
   });
+  if (socketNote !== undefined) {
+    page.on("console", (message) => {
+      const line = message.text();
+      if (line.startsWith(socketNote)) requests.push(line.slice(socketNote.length));
+    });
+  }
   page.on("load", () => {
     if (commits > commitsWhenSent) arrived = true;
   });
   page.on("request", (request) => {
     requests.push(request.url());
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      awaited = request;
       // A redirect continues the navigation before it; anything else after the first document is a new one.
       if (documents.length > 0 && request.redirectedFrom() === null) {
         sentOn = request;
@@ -109,7 +161,34 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
   });
   page.on("websocket", (socket) => requests.push(socket.url()));
 
+  /**
+   * Chromium says a load failed before its tab has shown the error page, and shows a page the gateway refused a
+   * moment after the read that met it has answered. Whatever is asked of the tab in that moment is "interrupted by
+   * another navigation", and so is what is asked after that. So a read starts when the tab has arrived where the
+   * read before sent it. Camoufox has no such moment.
+   */
+  async function tabSettled(): Promise<void> {
+    if (browser !== "chromium") return;
+    const limit = Date.now() + TAB_SETTLE_TIMEOUT_MS;
+    while (awaited !== undefined && Date.now() < limit) await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
+    awaited = undefined;
+  }
+
+  /** The tab or its browser is no longer there: a crash, a kill, or a provider that ended the session. */
+  const lost = (): boolean => page.isClosed() || page.context().browser()?.isConnected() === false;
+
+  /**
+   * A page that did not load is a result. A browser that is gone is not: the session is over, and the caller ends
+   * it. Asked after every read that failed, whichever step of it failed.
+   */
   async function read(url: string): Promise<PageCapture> {
+    const capture = await readPage(url);
+    if (capture.failure !== undefined && lost()) throw new DriverError(`the browser was lost during the read: ${capture.failure}`, "unknown");
+    return capture;
+  }
+
+  async function readPage(url: string): Promise<PageCapture> {
+    await tabSettled();
     // Cleared once for the read, not for each attempt: what an interrupted attempt asked for stays in the result.
     requests.length = 0;
     lastDocument = undefined;
@@ -210,5 +289,5 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     };
   }
 
-  return { browser: "camoufox", name: "playwright", read, close: () => launched.close() };
+  return { browser, name: "playwright", read, close };
 }

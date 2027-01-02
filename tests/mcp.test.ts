@@ -1,12 +1,9 @@
 import http from "node:http";
 import net from "node:net";
-import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
-import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { main } from "../bin/cli.js";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_MS, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
@@ -14,6 +11,7 @@ import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent } from "../src/mcp/page.js";
 import { INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
+import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, REPO, startRemoteChromium, TEST_REMOTE, type RemoteChromium, type Site } from "./mcp-helpers.js";
 
 /**
  * The MCP server, from the outside: a real MCP client starts `navvi mcp` over
@@ -22,208 +20,17 @@ import { INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
  * reaches it, and the count has to stay at zero.
  *
  * The browser is the one `NAVVI_BROWSER` names (Camoufox when it is unset), so
- * the same file proves both drivers.
+ * the same file proves both drivers. With `NAVVI_TEST_PROVIDER=test-remote` the
+ * client tests run once more against a Chromium this file starts by itself and
+ * the server only attaches to: the same pages and the same grant, with the outcomes the Playwright driver gives.
  */
-
-const REPO = resolve(import.meta.dirname, "..");
-const html = (title: string, body: string) => `<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`;
-
-interface Site {
-  origin: string;
-  /** `METHOD path` of every request that reached this server. */
-  seen: string[];
-  close(): Promise<void>;
-}
-
-async function listen(handler: http.RequestListener, onUpgrade?: (url: string) => void): Promise<Site> {
-  const seen: string[] = [];
-  const server = http.createServer((req, res) => {
-    seen.push(`${req.method} ${req.url}`);
-    handler(req, res);
-  });
-  server.on("upgrade", (req, socket) => {
-    seen.push(`UPGRADE ${req.url}`);
-    onUpgrade?.(req.url ?? "");
-    socket.destroy();
-  });
-  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
-  const { port } = server.address() as AddressInfo;
-  return {
-    origin: `http://127.0.0.1:${port}`,
-    seen,
-    close: () =>
-      new Promise<void>((done) => {
-        server.closeAllConnections();
-        server.close(() => done());
-      }),
-  };
-}
-
-/** A port nothing listens on. */
-async function deadOrigin(): Promise<string> {
-  const server = net.createServer();
-  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((done) => server.close(() => done()));
-  return `http://127.0.0.1:${port}`;
-}
 
 let outsider: Site;
 let site: Site;
 /** Answers held until the service worker of `/worker` has made both its requests. */
 const afterWorker: Array<() => void> = [];
 
-function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
-  const out = outsider.origin;
-  const send = (status: number, body: string, headers: Record<string, string> = {}): void => {
-    res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers }).end(body);
-  };
-  switch (req.url) {
-    case "/":
-      return send(200, html("Harbour Notes", `<h1>Harbour Notes</h1><p>The ferry leaves at seven.</p><p style="display:none">words nobody can see</p>
-        <nav><a href="/tides">Tide table</a> <a href="${out}/elsewhere">Elsewhere</a> <a href="/leaves">Leaves</a> <a href="mailto:keeper@example.com">Write</a></nav>`));
-    case "/tides":
-      return send(200, html("Tide table", "<h1>Tide table</h1><p>High water at noon.</p><a href='/'>Back</a>"));
-    case "/leaves":
-      return send(302, "", { location: `${out}/landed` });
-    case "/hops":
-      return send(302, "", { location: "/tides" });
-    case "/embeds":
-      return send(200, html("Borrowed parts", `<h1>Borrowed parts</h1><p>This page asks another origin for things.</p>
-        <img src="${out}/picture.png" alt=""><iframe src="${out}/frame"></iframe>
-        <script>fetch("${out}/data").catch(() => {}); try { new WebSocket("${out.replace("http", "ws")}/socket"); } catch {}</script>`));
-    case "/empty":
-      return send(200, "");
-    case "/unseen":
-      return send(200, html("Unseen", '<p style="display:none">all of it is hidden</p>'));
-    case "/hidden-part":
-      return send(200, html("Hidden part", '<p hidden>Invisible words</p><button aria-label="Share"></button>'));
-    case "/hidden-body":
-      return send(200, '<!doctype html><html><head><title>Hidden body</title></head><body style="display:none">Hidden sentence. <a href="/tides">A link nobody sees</a></body></html>');
-    case "/label":
-      return send(200, html("Label", `<p>One link has a very long name.</p><a href="/tides">${"n".repeat(240)}</a> <a href="/">Short</a>`));
-    case "/boundary":
-      // The character after each limit is a space, and more follows it.
-      return send(200, html("Boundary", `<p>${"x".repeat(20_000)} and more words after the limit</p>`));
-    case "/boundary-label":
-      return send(200, html("Boundary label", `<p>One link's name runs past the limit at a space.</p><a href="/tides">${"n".repeat(200)} and more</a>`));
-    case "/exact":
-      // 19,799 characters, a space and a 200-character link: exactly at the text limit and at the label limit.
-      return send(200, html("Exact", `<p>${"x".repeat(19_799)} <a href="/tides">${"n".repeat(200)}</a></p>`));
-    case "/chapters":
-      return send(200, html("Chapters", `<h1>Chapters</h1><ol>${Array.from({ length: 12 }, (_, i) => `<li><a href="/chapter/${i + 1}">Chapter ${i + 1}</a></li>`).join("")}</ol>`));
-    case "/many":
-      return send(200, html("Many", `<p>More links than one result holds.</p>${Array.from({ length: 201 }, (_, i) => `<a href="/n/${i + 1}">n${i + 1}</a> `).join("")}`));
-    case "/visit": {
-      const returning = (req.headers.cookie ?? "").includes("visited=yes");
-      return send(200, html("Visit", `<p>${returning ? "Welcome back." : "First visit."}</p>`), { "set-cookie": "visited=yes; Path=/" });
-    }
-    case "/broken":
-      return send(500, html("Broken", "<h1>It broke</h1>"));
-    case "/based":
-      return send(200, html("Based", '<h1>Based</h1><a href="page">Relative to the base</a>').replace("<head>", '<head><base href="/deep/">'));
-    case "/long":
-      return send(200, html("Long", `<p>${"tides".repeat(4_050)}</p>`));
-    case "/sub-ws":
-      return send(200, html("Socket", `<h1>Socket</h1><p>This page opens a socket to another origin and asks it for nothing else.</p>
-        <script>try { new WebSocket("${out.replace("http", "ws")}/socket"); } catch {}</script>`));
-    case "/sub-fetch":
-      return send(200, html("Fetch", `<h1>Fetch</h1><p>This page fetches from another origin.</p><script>fetch("${out}/data").catch(() => {});</script>`));
-    case "/sub-fetch-late":
-      // Asked for a moment after the page has loaded.
-      return send(200, html("Late fetch", `<h1>Late fetch</h1><p>This page fetches from another origin once it has loaded.</p>
-        <script>addEventListener("load", () => setTimeout(() => fetch("${out}/late").catch(() => {}), 100));</script>`));
-    case "/sub-meta":
-      return send(200, html("Refresh", "<h1>Refresh</h1><p>This page sends the tab to another origin.</p>").replace("<head>", `<head><meta http-equiv="refresh" content="0; url=${out}/landed">`));
-    case "/sub-location":
-      return send(200, html("Location", `<h1>Location</h1><p>This page sends the tab to another origin.</p><script>location.href = "${out}/landed";</script>`));
-    case "/sub-form":
-      return send(200, html("Form", `<h1>Form</h1><p>This page sends a form to another origin.</p>
-        <form id="go" method="post" action="${out}/landed"><input name="word" value="tide"></form><script>document.getElementById("go").submit();</script>`));
-    case "/sub-inside":
-      // The tab is sent on, and stays inside the grant.
-      return send(200, html("Refresh inside", "<h1>Refresh inside</h1><p>This page sends the tab to another page of its own origin.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/tides">'));
-    case "/sub-inside-broken":
-      return send(200, html("Location inside", '<h1>Location inside</h1><p>This page sends the tab to a page of its own origin that fails.</p><script>location.href = "/broken";</script>'));
-    case "/sub-hops":
-      // The tab is sent to an address that redirects before it answers.
-      return send(200, html("Refresh to a redirect", "<h1>Refresh to a redirect</h1><p>This page sends the tab to an address that redirects.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/hops">'));
-    case "/sub-hops-broken":
-      return send(200, html("Location to a redirect", '<h1>Location to a redirect</h1><p>This page sends the tab to an address that redirects to a page that fails.</p><script>location.href = "/hops-broken";</script>'));
-    case "/hops-broken":
-      return send(302, "", { location: "/broken" });
-    case "/sub-slow":
-      // The tab is sent to a page that shows its text at once and finishes loading two seconds later.
-      return send(200, html("Refresh to a slow page", "<h1>Refresh to a slow page</h1><p>This page sends the tab to a page that loads slowly.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/slow">'));
-    case "/slow":
-      return send(200, html("Slow page", '<h1>Slow page</h1><p>This page fetches from another origin when its last script arrives.</p><script src="/slow.js"></script>'));
-    case "/slow.js":
-      setTimeout(() => void (res.destroyed || send(200, `fetch("${out}/from-slow").catch(() => {});`, { "content-type": "text/javascript" })), 2_000);
-      return;
-    case "/sub-self":
-      // A form sent to the page's own address, which answers with a redirect to the slow page.
-      if (req.method === "POST") return send(302, "", { location: "/slow" });
-      return send(200, html("Form to itself", `<h1>Form to itself</h1><p>This page sends a form to its own address.</p>
-        <form id="go" method="post" action="/sub-self"><input name="word" value="tide"></form><script>document.getElementById("go").submit();</script>`));
-    case "/sub-back":
-      // The tab is sent away once, and the address it is sent to redirects back here.
-      return send(200, html("There and back", `<h1>There and back</h1><p>This page sends the tab away once and it comes back.</p>
-        <script>if (!sessionStorage.getItem("back")) { sessionStorage.setItem("back", "1"); location.href = "/hop-back"; }</script>`));
-    case "/hop-back":
-      return send(302, "", { location: "/sub-back" });
-    case "/sub-stuck":
-      return send(200, html("Refresh to a stuck page", "<h1>Refresh to a stuck page</h1><p>This page sends the tab to a page that does not finish loading.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/stuck">'));
-    case "/stuck":
-      return send(200, html("Stuck page", '<h1>Stuck page</h1><p>The picture of this page is not answered in time.</p><img src="/never" alt="">'));
-    case "/never":
-      // Answered long after the read has given up.
-      setTimeout(() => void (res.destroyed || send(200, "", { "content-type": "image/gif" })), 20_000).unref();
-      return;
-    case "/sub-late-leave":
-      // The tab is sent to an address of this origin that answers two seconds later, with a redirect to another origin.
-      return send(200, html("Refresh to a late redirect", "<h1>Refresh to a late redirect</h1><p>This page sends the tab to an address that redirects to another origin after a while.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/late-leave">'));
-    case "/late-leave":
-      setTimeout(() => void (res.destroyed || send(302, "", { location: `${out}/landed` })), 2_000).unref();
-      return;
-    case "/sub-forbidden":
-      return send(200, html("Location to a forbidden page", '<h1>Location to a forbidden page</h1><p>This page sends the tab to a page of its own origin that answers 403.</p><script>location.href = "/forbidden";</script>'));
-    case "/forbidden":
-      return send(403, html("Forbidden", "<h1>Not for you</h1>"));
-    case "/sub-twice":
-    case "/sub-twice-broken":
-      // The tab is sent to a page that loads and, a moment later, sends it on again.
-      return send(200, html("Sent on twice", "<h1>Sent on twice</h1><p>This page sends the tab to a page that sends it on again.</p>").replace("<head>", `<head><meta http-equiv="refresh" content="0; url=${req.url === "/sub-twice" ? "/second" : "/second-broken"}">`));
-    case "/second":
-    case "/second-broken":
-      // Its last script arrives two seconds later, so the read is already waiting for this page when it sends the tab on.
-      return send(200, html("Second", `<h1>Second</h1><p>This page sends the tab on once it has loaded.</p>
-        <script>addEventListener("load", () => setTimeout(() => { location.href = "${req.url === "/second" ? "/tides" : "/broken"}"; }, 100));</script><script src="/wait.js"></script>`));
-    case "/wait.js":
-      setTimeout(() => void (res.destroyed || send(200, "", { "content-type": "text/javascript" })), 2_000).unref();
-      return;
-    case "/worker":
-      // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
-      return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">
-        <script>navigator.serviceWorker.register("/sw.js").catch(() => {});</script>`));
-    case "/sw.js":
-      return send(200, `self.addEventListener("install", (event) => { self.skipWaiting(); event.waitUntil(fetch("${out}/from-worker").catch(() => {}).then(() => fetch("/worker-ran")).catch(() => {})); });`, { "content-type": "text/javascript" });
-    case "/worker-ran":
-      for (const answer of afterWorker.splice(0)) answer();
-      return send(200, "ok");
-    case "/after-worker": {
-      const answer = (): void => {
-        clearTimeout(timer);
-        if (!res.writableEnded) send(200, "", { "content-type": "image/gif" });
-      };
-      // A browser whose worker never runs still gets its answer, and the test then fails on what it asserts.
-      const timer = setTimeout(answer, 15_000);
-      afterWorker.push(answer);
-      return;
-    }
-    default:
-      return send(404, html("Not found", "<h1>Not found</h1>"));
-  }
-}
+const pages = madeUpPages(() => outsider, afterWorker);
 
 const settle = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
@@ -392,9 +199,11 @@ describe("the gateway", () => {
         }
         return { url, status: 200, title: "T", text: "some text", links: [], requests };
       },
-      async close() {},
+      async close() {
+        return "ended";
+      },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: guarded.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: guarded.watch });
     const page = await navigator.navigate({ operation: "read", url: `${site.origin}/with-part` });
     expect(page).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
     expect(page.reason).toContain("resolves to a private address");
@@ -428,9 +237,11 @@ describe("the gateway", () => {
         await watched.quiet();
         return { url, status: 200, title: "T", text: "some text", links: [], requests: [...requests] };
       },
-      async close() {},
+      async close() {
+        return "ended";
+      },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: watched.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: watched.watch });
     expect(await navigator.navigate({ operation: "read", url: `${site.origin}/asks-late` })).toMatchObject({ outcome: "partial", refused: [outsider.origin] });
     await late;
     await watched.close();
@@ -520,9 +331,11 @@ describe("a gateway decision that takes time", () => {
         }
         return { url, status: 200, title: "T", text: "some text", links: [], requests: [url] };
       },
-      async close() {},
+      async close() {
+        return "ended";
+      },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: slow.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: slow.watch });
     const first = await navigator.navigate({ operation: "read", url: `${local.origin}/with-part` });
     // The result waited for the decision.
     expect(resolved).toBe(1);
@@ -571,9 +384,10 @@ describe("a name that never resolves", () => {
       },
       async close() {
         closed += 1;
+        return "ended";
       },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: stalled.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: stalled.watch });
     const started = Date.now();
     expect(await navigator.navigate({ operation: "read", url: `${local.origin}/with-part` })).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
     expect((await part)!.status).toBe(502);
@@ -608,6 +422,7 @@ function fakeDriver(captures: Record<string, Partial<PageCapture> | Error>): { d
     },
     async close() {
       closed += 1;
+      return "ended";
     },
   };
   return { driver, asked, closed: () => closed };
@@ -621,7 +436,7 @@ describe("the navigator's outcomes", () => {
   const grant = parseGrant(["https://a.example"]);
   const make = (captures: Record<string, Partial<PageCapture> | Error>) => {
     const fake = fakeDriver(captures);
-    return { ...fake, navigator: new Navigator({ grant, start: async () => fake.driver }) };
+    return { ...fake, navigator: new Navigator({ grant, start: async () => fakeSession(fake.driver) }) };
   };
   const read = (navigator: Navigator, url: string) => navigator.navigate({ operation: "read", url });
 
@@ -783,19 +598,6 @@ describe("opening a page in Camoufox", () => {
 
 // ------------------------------------------------------------ the command
 
-async function cli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const stdout = new PassThrough();
-  const stderr = new PassThrough();
-  let out = "";
-  let err = "";
-  stdout.on("data", (chunk) => (out += chunk));
-  stderr.on("data", (chunk) => (err += chunk));
-  const stdin = new PassThrough();
-  stdin.end();
-  const code = await main(argv, { stdin, stdout, stderr, env: {}, cwd: REPO });
-  return { code, stdout: out, stderr: err };
-}
-
 describe("navvi mcp, before anything starts", () => {
   it.each([
     ["no origin at all", ["mcp"], /at least one --allow-origin/],
@@ -814,17 +616,25 @@ describe("navvi mcp, before anything starts", () => {
   it("prints the usage for --help and starts nothing", async () => {
     const result = await cli(["mcp", "--help"]);
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain("navvi mcp --allow-origin <origin>");
+    expect(result.stdout).toContain("navvi mcp --provider local-process --allow-origin <origin>");
     expect(result.stderr).toBe("");
   });
 });
 
 // ------------------------------------------------- a real client and browser
 
-describe("navvi mcp, through an MCP client", () => {
-  const browser = defaultBrowser(process.env);
+/** The provider the client tests name: the built-in one, or the fixture when `NAVVI_TEST_PROVIDER` says so. */
+const attached = process.env.NAVVI_TEST_PROVIDER === TEST_REMOTE;
+const provider = attached ? `${TEST_REMOTE}:fixture` : "local-process";
+
+describe(`navvi mcp, through an MCP client (${provider})`, () => {
+  // A browser the server attaches to is Chromium: Camoufox has no DevTools endpoint.
+  const browser = attached ? "chromium" : defaultBrowser(process.env);
+  // agent-browser drives the Chromium the server starts; Playwright drives Camoufox and a Chromium the server attaches to.
+  const driver = browser === "chromium" && !attached ? "agent-browser" : "playwright";
   let client: Client;
   let dead: string;
+  let remote: RemoteChromium | undefined;
   let stderr = "";
   /** How often a page whose outcome once depended on timing is read. */
   const REPEATS = 5;
@@ -845,9 +655,15 @@ describe("navvi mcp, through an MCP client", () => {
     outsider = await listen((_req, res) => res.end("outside"));
     site = await listen(pages);
     dead = await deadOrigin();
+    if (attached) {
+      remote = await startRemoteChromium();
+      const server = await connectTestRemote({ endpoint: remote.endpoint, origins: [site.origin, dead], provider });
+      client = server.client;
+      return;
+    }
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--allow-origin", site.origin, "--allow-origin", dead, "--allow-private-host", "127.0.0.1"],
+      args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--provider", provider, "--allow-origin", site.origin, "--allow-origin", dead, "--allow-private-host", "127.0.0.1"],
       cwd: REPO,
       // Settings that would send loopback requests around a proxy; the server must not let them reach the browser.
       env: { ...(process.env as Record<string, string>), NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost", AGENT_BROWSER_PROXY_BYPASS: "127.0.0.1,localhost" },
@@ -860,6 +676,7 @@ describe("navvi mcp, through an MCP client", () => {
 
   afterAll(async () => {
     await client?.close();
+    await remote?.stop();
     await site?.close();
     await outsider?.close();
   });
@@ -877,7 +694,7 @@ describe("navvi mcp, through an MCP client", () => {
 
   it("reads a page: title, visible text and links with refs", async () => {
     const page = await read(`${site.origin}/`);
-    expect(page, stderr).toMatchObject({ outcome: "complete", source: `${site.origin}/`, status: 200, title: "Harbour Notes", browser, driver: browser === "chromium" ? "agent-browser" : "playwright" });
+    expect(page, stderr).toMatchObject({ outcome: "complete", source: `${site.origin}/`, status: 200, title: "Harbour Notes", browser, driver });
     expect(page.text).toContain("The ferry leaves at seven.");
     expect(page.text).not.toContain("words nobody can see");
     expect(page.links).toEqual([
@@ -1041,7 +858,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 300_000);
 
-  it.runIf(browser === "camoufox")("gives the status of the page at the end of a redirect, when a page sent the tab to the redirect", async () => {
+  it.runIf(driver === "playwright")("gives the status of the page at the end of a redirect, when a page sent the tab to the redirect", async () => {
     const moved = await read(`${site.origin}/sub-hops`);
     expect(moved).toMatchObject({ outcome: "complete", status: 200, source: `${site.origin}/sub-hops`, url: `${site.origin}/tides`, title: "Tide table" });
     expect(moved.text).toContain("High water at noon.");
@@ -1050,7 +867,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(failing.text).toBeUndefined();
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("reads the page a page sends the tab to once that page has loaded", async () => {
+  it.runIf(driver === "playwright")("reads the page a page sends the tab to once that page has loaded", async () => {
     // The page shows its text at once; its last script arrives two seconds later and asks another origin for something.
     // A read that took the text when the page had answered, and not when it had loaded, called the page complete.
     const page = await read(`${site.origin}/sub-slow`);
@@ -1060,7 +877,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("waits for the page at the end of a form sent to the page's own address", async () => {
+  it.runIf(driver === "playwright")("waits for the page at the end of a form sent to the page's own address", async () => {
     // The first request of the navigation has the sender's address; the page that is read is the one the redirect ends at.
     const page = await read(`${site.origin}/sub-self`);
     expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-self`, url: `${site.origin}/slow`, title: "Slow page", refused: [outsider.origin] });
@@ -1068,7 +885,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("reads a page the tab came back to, without a status", async () => {
+  it.runIf(driver === "playwright")("reads a page the tab came back to, without a status", async () => {
     const page = await read(`${site.origin}/sub-back`);
     // Two documents were asked for at this address, so which answer the text belongs to is not known.
     expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-back`, title: "There and back" });
@@ -1076,7 +893,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(page.text).toContain("it comes back");
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("gives up on a page the tab was sent to that does not load in ten seconds", async () => {
+  it.runIf(driver === "playwright")("gives up on a page the tab was sent to that does not load in ten seconds", async () => {
     const started = Date.now();
     const page = await read(`${site.origin}/sub-stuck`);
     expect(page).toMatchObject({ outcome: "blocked", source: `${site.origin}/sub-stuck`, reason: expect.stringContaining("had not loaded") });
@@ -1086,7 +903,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(took).toBeLessThan(18_000);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("does not wait for a load when a redirect sends the tab out of the grant after a while", async () => {
+  it.runIf(driver === "playwright")("does not wait for a load when a redirect sends the tab out of the grant after a while", async () => {
     const started = Date.now();
     const page = await read(`${site.origin}/sub-late-leave`);
     expect(page).toMatchObject({ outcome: "denied", source: `${site.origin}/sub-late-leave`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin` });
@@ -1100,7 +917,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("gives the status of the last page when the tab is sent on twice", async () => {
+  it.runIf(driver === "playwright")("gives the status of the last page when the tab is sent on twice", async () => {
     const moved = await read(`${site.origin}/sub-twice`);
     expect(moved).toMatchObject({ outcome: "complete", status: 200, source: `${site.origin}/sub-twice`, url: `${site.origin}/tides`, title: "Tide table" });
     const failing = await read(`${site.origin}/sub-twice-broken`);
@@ -1114,7 +931,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(moved.text).toContain("High water at noon.");
     const failing = await read(`${site.origin}/sub-inside-broken`);
     expect(failing).toMatchObject({ source: `${site.origin}/sub-inside-broken`, url: `${site.origin}/broken` });
-    if (browser === "camoufox") {
+    if (driver === "playwright") {
       // Playwright says which response is the tab's, so the status is the one of the page the tab was sent to.
       expect(moved).toMatchObject({ outcome: "complete", status: 200 });
       expect(failing).toMatchObject({ outcome: "blocked", status: 500 });
@@ -1158,8 +975,26 @@ describe("navvi mcp, through an MCP client", () => {
     // The page remembers a browser by its cookie, so a browser that was not ended would be welcomed back.
     expect((await read(`${site.origin}/visit`)).text).toBe("First visit.");
     expect((await read(`${site.origin}/visit`)).text).toBe("Welcome back.");
-    expect(await navigate({ operation: "close" })).toMatchObject({ outcome: "complete", source: `${site.origin}/visit` });
+    const before = Date.now();
+    const closed = await navigate({ operation: "close" });
+    expect(closed).toMatchObject({ outcome: "complete", source: `${site.origin}/visit` });
+    // The receipt: who ended the session, why, when, and what became of the browser. Only a browser the server started is ended.
+    expect(closed.receipt).toMatchObject({
+      provider: attached ? TEST_REMOTE : "local-process",
+      account: attached ? "fixture" : null,
+      endedBy: "caller",
+      reason: "the caller asked to close",
+      browser: attached ? "left running" : "ended",
+    });
+    expect(closed.receipt!.session).not.toBe("");
+    const closedAt = Date.parse(closed.receipt!.closedAt);
+    expect(closedAt).toBeGreaterThanOrEqual(before);
+    expect(closedAt).toBeLessThanOrEqual(Date.now());
+    if (remote !== undefined) expect(remote.alive()).toBe(true);
     expect(await read(`${site.origin}/visit`)).toMatchObject({ outcome: "complete", text: "First visit." });
+    // Nothing was open after a close that found no session, so there is no receipt to give.
+    await navigate({ operation: "close" });
+    expect((await navigate({ operation: "close" })).receipt).toBeUndefined();
     expect(outsider.seen).toEqual([]);
   });
 });

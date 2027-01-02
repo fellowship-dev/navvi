@@ -2,6 +2,7 @@ import { isUsableResponse } from "../browser/network-capture.js";
 import type { BrowserName } from "../input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "./driver.js";
 import { isGranted, originOf, type Grant } from "./grant.js";
+import type { CloseCause, CloseReceipt, ProviderSession } from "./provider.js";
 
 /**
  * What one `navigate` call ended as. There is no fifth word and no result
@@ -61,6 +62,8 @@ export interface NavigateResult {
   granted?: string[];
   browser?: BrowserName;
   driver?: PageDriver["name"];
+  /** Given when a browser session was ended: by `close`, and by a read that is `blocked` because the browser failed. Who ended it, when, why, and what became of the browser. */
+  receipt?: CloseReceipt;
 }
 
 export const LIMITS = { textChars: 20_000, links: 200, linkTextChars: 200 } as const;
@@ -69,8 +72,8 @@ const ABOUT_BLANK = "about:blank";
 
 export interface NavigatorOptions {
   grant: Grant;
-  /** Starts the browser. Called on the first read, and again after `close`. */
-  start: () => Promise<PageDriver>;
+  /** Asks the provider for a browser session. Called on the first read, and again after `close`. */
+  start: () => Promise<ProviderSession>;
   /** Watches the gateway for one read; see `Gateway.watch`. Settling gives the granted hosts it refused to connect to. */
   watch?: () => { settle(): Promise<string[]> };
 }
@@ -82,6 +85,7 @@ export interface NavigatorOptions {
  * One page at a time: calls are queued.
  */
 export class Navigator {
+  private session: ProviderSession | undefined;
   private driver: PageDriver | undefined;
   private observation = 0;
   private links = new Map<string, string>();
@@ -96,20 +100,21 @@ export class Navigator {
     return next;
   }
 
-  /** Ends the browser; the next read starts a new one. */
-  async close(): Promise<void> {
-    const driver = this.driver;
+  /** Ends the browser session and answers with its receipt; undefined when none was open. The next read asks for a new one. */
+  async close(cause: CloseCause): Promise<CloseReceipt | undefined> {
+    const session = this.session;
+    this.session = undefined;
     this.driver = undefined;
     this.links.clear();
     this.current = ABOUT_BLANK;
-    if (driver) await driver.close();
+    return session?.close(cause);
   }
 
   private async handle(request: NavigateRequest): Promise<NavigateResult> {
     if (request.operation === "close") {
       const source = this.current;
-      await this.close();
-      return { outcome: "complete", source };
+      const receipt = await this.close({ by: "caller", reason: "the caller asked to close" });
+      return { outcome: "complete", source, ...(receipt !== undefined ? { receipt } : {}) };
     }
     if (request.operation === "follow") {
       const target = request.ref === undefined ? undefined : this.links.get(request.ref);
@@ -144,14 +149,17 @@ export class Navigator {
     // The gateway's decisions are counted for the read in which the request arrived.
     const watch = this.options.watch?.();
     try {
-      driver = this.driver ??= await this.options.start();
+      this.session ??= await this.options.start();
+      // Ready means the browser answered a command, not that it was asked for.
+      driver = this.driver ??= await this.session.ready();
       capture = await driver.read(source);
     } catch (error) {
       await watch?.settle().catch(() => undefined);
-      // A driver that threw is in an unknown state: end it, and let the next read start a clean one.
-      await this.close().catch(() => undefined);
       const said = error instanceof Error ? (error.message.split("\n")[0] ?? error.message) : String(error);
-      return { outcome: "blocked", source, reason: error instanceof DriverError ? said : `the browser failed: ${said}` };
+      const reason = error instanceof DriverError ? said : `the browser failed: ${said}`;
+      // A driver that threw is in an unknown state: end its session, and let the next read ask for a clean one.
+      const receipt = await this.close({ by: "navvi", reason }).catch(() => undefined);
+      return { outcome: "blocked", source, reason, ...(receipt !== undefined ? { receipt } : {}) };
     }
     // Waits for every request the gateway received during the read to be decided.
     const unreached = (await watch?.settle()) ?? [];

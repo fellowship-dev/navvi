@@ -115,7 +115,7 @@ async function firstRun(browser, flags, urls) {
  */
 async function mcpRun(browser, flags, url) {
   const label = flags.length ? `${browser} (${flags.join(" ")})` : `${browser} (default)`;
-  const child = spawn("navvi", ["mcp", "--allow-origin", new URL(url).origin, "--allow-private-host", "127.0.0.1", ...flags], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn("navvi", ["mcp", "--provider", "local-process", "--allow-origin", new URL(url).origin, "--allow-private-host", "127.0.0.1", ...flags], { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   let stderr = "";
   child.stderr.on("data", (chunk) => (stderr += chunk));
   const waiting = new Map();

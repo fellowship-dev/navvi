@@ -36,6 +36,14 @@ export interface Gateway {
   /** The proxy URL the browser is started with. */
   readonly url: string;
   /**
+   * A second page only this gateway serves, at the gateway's own loopback
+   * address. It is answered only when the request names the whole address, the
+   * way a browser asks a proxy. A browser that sends loopback requests direct
+   * asks this port for a path and gets a 400, so showing this page proves that
+   * loopback goes through the gateway too.
+   */
+  readonly loopbackCanaryUrl: string;
+  /**
    * Starts watching for one read. A request that arrives while the watch is
    * the current one belongs to it, however long its name takes to resolve.
    * Starting a watch ends the one before it.
@@ -59,6 +67,15 @@ export interface Gateway {
 export const CANARY_URL = "http://navvi-gateway.invalid/ready";
 export const CANARY_TITLE = "navvi gateway ready";
 const CANARY_PAGE = `<!doctype html><title>${CANARY_TITLE}</title><p>${CANARY_TITLE}</p>`;
+const LOOPBACK_CANARY_PATH = "/navvi-loopback-ready";
+/**
+ * A page only this gateway serves, for the capability probe. With `?set=<marker>`
+ * it stores the marker as a cookie; every answer shows the cookie the browser
+ * sent. A marker that comes back in a later session was kept by the browser.
+ */
+export const PROBE_URL = "http://navvi-gateway.invalid/probe";
+export const PROBE_TEXT = "navvi probe cookie: ";
+const PROBE_COOKIE = "navvi-probe";
 
 const UPSTREAM_TIMEOUT_MS = 30_000;
 /** How long a name may take to resolve. A lookup the system never answers must not hold a read. */
@@ -88,6 +105,8 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   /** When the last request arrived, and how many are waiting for their decision. */
   let lastArrival = 0;
   let deciding = 0;
+  /** Known once the port is; nothing is served before that. */
+  let loopbackCanaryUrl = "";
 
   /** The address to connect to for a granted host, checked at the moment of connecting. */
   async function decide(host: string): Promise<Verdict> {
@@ -141,9 +160,15 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
         // Not a proxy request: someone asked this port for a path.
         return refuse(400);
       }
-      if (url.href === CANARY_URL && req.method === "GET") {
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": String(Buffer.byteLength(CANARY_PAGE)), "cache-control": "no-store" }).end(CANARY_PAGE);
-        return;
+      const page = (body: string, headers: http.OutgoingHttpHeaders = {}) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-length": String(Buffer.byteLength(body)), "cache-control": "no-store", ...headers }).end(body);
+      };
+      if ((url.href === CANARY_URL || url.href === loopbackCanaryUrl) && req.method === "GET") return page(CANARY_PAGE);
+      if (`${url.origin}${url.pathname}` === PROBE_URL && req.method === "GET") {
+        const sent = new RegExp(`(?:^|; )${PROBE_COOKIE}=([a-z0-9-]{1,64})(?:;|$)`).exec(req.headers.cookie ?? "")?.[1];
+        const marker = url.searchParams.get("set");
+        const store = marker !== null && /^[a-z0-9-]{1,64}$/.test(marker) ? { "set-cookie": `${PROBE_COOKIE}=${marker}; Max-Age=3600; Path=/` } : {};
+        return page(`<!doctype html><title>navvi probe</title><p>${PROBE_TEXT}${sent ?? "none"}</p>`, store);
       }
       const origin = originOf(url.href);
       // Only plain http arrives in this form; https arrives as CONNECT.
@@ -219,9 +244,11 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     server.listen(0, "127.0.0.1", ready);
   });
   const { port } = server.address() as AddressInfo;
+  loopbackCanaryUrl = `http://127.0.0.1:${port}${LOOPBACK_CANARY_PATH}`;
 
   return {
     url: `http://127.0.0.1:${port}`,
+    loopbackCanaryUrl,
     watch: () => {
       const watch = { hosts: new Set<string>(), pending: new Set<Promise<Verdict>>() };
       current = watch;

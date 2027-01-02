@@ -32,12 +32,30 @@ export interface PageDriver {
   /** The tool that drives the browser, named in every result. */
   readonly name: "agent-browser" | "playwright";
   read(url: string): Promise<PageCapture>;
-  close(): Promise<void>;
+  /** Ends this driver's use of the browser and says what became of the browser. */
+  close(): Promise<BrowserFate>;
 }
 
-/** A driver could not start or reach its browser. The message is written for the person running the server. */
+/**
+ * What became of a browser when its session was closed. `ended`: the browser
+ * was navvi's to end and it confirmed the end. `left running`: the browser was
+ * not navvi's, navvi only let go of it, and it still answered afterwards.
+ * `never started`: navvi asked for a browser and none started. `unknown`: what
+ * became of it could not be confirmed.
+ */
+export type BrowserFate = "ended" | "left running" | "never started" | "unknown";
+
+/**
+ * A driver could not start or reach its browser. The message is written for
+ * the person running the server. `browser` is what became of the browser the
+ * driver was starting, as far as the driver could confirm it; the close receipt
+ * repeats it.
+ */
 export class DriverError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly browser: BrowserFate = "unknown",
+  ) {
     super(message);
     this.name = "DriverError";
   }
@@ -50,5 +68,7 @@ export interface DriverOptions {
   quiet: () => Promise<void>;
   /** Whether an address is inside the grant. A driver asks only to stop waiting for a page the gateway has refused; the navigator decides the outcome. */
   granted: (url: string) => boolean;
+  /** A page the gateway serves only to a browser that sends loopback requests through it; see `Gateway.loopbackCanaryUrl`. Asked for by a driver that did not start its browser. */
+  loopbackCanaryUrl: string;
   headed: boolean;
 }
