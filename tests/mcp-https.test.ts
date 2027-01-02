@@ -267,10 +267,10 @@ describe.each(browsers)(`navvi mcp and https (%s, ${process.platform})`, (browse
       for (const way of WAYS) {
         const count = added[name]![way]!;
         if (name === "onlyHttps") expect(count.httpRequests, `${name}, ${way}`).toBeGreaterThan(0);
-        // Without trust a browser ends the handshake at the certificate, so a request is counted only with it.
-        else if (trust !== undefined) expect(count.httpsRequests, `${name}, ${way}`).toBeGreaterThan(0);
+        // Without trust a browser begins a handshake and ends it at the certificate. With it the request arrives, on a
+        // connection that may have been open already.
+        else expect(trust === undefined ? count.tlsStarted : count.httpsRequests, `${name}, ${way}`).toBeGreaterThan(0);
       }
-      if (name !== "onlyHttps") expect(added[name]!.address!.tlsStarted, name).toBeGreaterThan(0);
     }
   }, 240_000);
 });
