@@ -291,28 +291,33 @@ more key-like characters that is not a box's id. That is a filter on shapes,
 not a promise that no credential can pass.
 
 **What was observed**, on January 2, 2027, from one machine with the `pylot`
-command, on made-up pages served inside the box by two servers, one granted
-and one not:
+command and the packed package of commit `b8548a6`, on made-up pages served
+inside the box by two servers, one granted and one not. Camoufox, on a recipe
+with a 40-minute lease:
 
-- The box's navvi answered a tool listing 252 seconds after the box was
-  asked for, with Camoufox, and 253 seconds for a second box. Pylot called
-  each box ready after 91 and 89 seconds; the rest is the install and the
-  browser's download.
-- A granted page was read and its link followed, which was `complete`. The
-  address of the server that was not granted was `denied`, and a page that
-  asks that server for a picture was `partial` and named it. That server
-  logged no request. The first read of the run was `partial` for a reason of
-  the run's own: it had also granted the probe page's made-up host, which
-  does not resolve, and the read said so.
-- A read took 0.8 to 1.8 seconds, the first one 5.9, a refusal 0.2, and
-  `close` 6.0.
-- `close` returned a receipt whose `closedAt` is the `stoppedAt` of Pylot's
-  record, and Pylot's record said `terminated`, `operator_stop`.
-- A cookie stored in the first box was not there in the second:
-  `persistence: no`.
+- The box's navvi answered a tool listing, with `navigate` alone, 255 seconds
+  after the box was asked for. Pylot called the box ready after 91 seconds;
+  the rest is the install and the browser's download.
+- A granted page was read (`complete`) and its link followed (`complete`).
+  The address of the server that was not granted was `denied` by the navvi in
+  the box, and a page that asks that server for a picture was `partial` and
+  named it. That server logged no request. A ref of an earlier page was
+  `denied`.
+- The first read took 6.1 seconds, the others 0.8 to 1.4, a refusal 0.2, and
+  `close` 6.1.
+- `close` returned a receipt with `endedBy: caller`, `browser: ended` and a
+  `closedAt` equal to the `stoppedAt` of Pylot's record, which said
+  `terminated`, `operator_stop`.
 
-These steps drove the provider and the relay of the packed package directly;
-the `navvi mcp` command in front of them was run only in the tests.
+An earlier pair of boxes, with the package of commit `90a6773`, gave the
+capability row: a cookie stored in the first box was kept inside that session
+and was not there in the second, `persistence: no`. Those two boxes were
+ready after 252 and 253 seconds.
+
+These runs drove the provider's session directly: launch, ready, the tool of
+the navvi in the box, close. The relay in front of it and the `navvi mcp`
+command ran in the tests only, because the machine the runs were made from
+has none of navvi's dependencies installed.
 
 **What it does not hold.** Everything in the box that is not a request of
 navvi's browser. The box has open outbound access and the browser runs there
