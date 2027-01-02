@@ -179,6 +179,24 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       // Answered long after the read has given up.
       setTimeout(() => void (res.destroyed || send(200, "", { "content-type": "image/gif" })), 20_000).unref();
       return;
+    case "/sub-late-leave":
+      // The tab is sent to an address of this origin that answers two seconds later, with a redirect to another origin.
+      return send(200, html("Refresh to a late redirect", "<h1>Refresh to a late redirect</h1><p>This page sends the tab to an address that redirects to another origin after a while.</p>").replace("<head>", '<head><meta http-equiv="refresh" content="0; url=/late-leave">'));
+    case "/late-leave":
+      setTimeout(() => void (res.destroyed || send(302, "", { location: `${out}/landed` })), 2_000).unref();
+      return;
+    case "/sub-forbidden":
+      return send(200, html("Location to a forbidden page", '<h1>Location to a forbidden page</h1><p>This page sends the tab to a page of its own origin that answers 403.</p><script>location.href = "/forbidden";</script>'));
+    case "/forbidden":
+      return send(403, html("Forbidden", "<h1>Not for you</h1>"));
+    case "/sub-twice":
+    case "/sub-twice-broken":
+      // The tab is sent to a page that loads and, a moment later, sends it on again.
+      return send(200, html("Sent on twice", "<h1>Sent on twice</h1><p>This page sends the tab to a page that sends it on again.</p>").replace("<head>", `<head><meta http-equiv="refresh" content="0; url=${req.url === "/sub-twice" ? "/second" : "/second-broken"}">`));
+    case "/second":
+    case "/second-broken":
+      return send(200, html("Second", `<h1>Second</h1><p>This page sends the tab on once it has loaded.</p>
+        <script>addEventListener("load", () => setTimeout(() => { location.href = "${req.url === "/second" ? "/tides" : "/broken"}"; }, 100));</script>`));
     case "/worker":
       // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">
@@ -1009,8 +1027,8 @@ describe("navvi mcp, through an MCP client", () => {
       for (let round = 1; round <= REPEATS; round++) {
         const started = Date.now();
         const page = await read(`${site.origin}${path}`);
-        // A refused address is not waited for. The first read starts the browser, so it is not timed.
-        if (round > 1) expect(Date.now() - started, `${path}, read ${round}`).toBeLessThan(5_000);
+        // A refused address is not waited for. The first read of the group starts the browser, so it is not timed.
+        if (path !== "/sub-meta" || round > 1) expect(Date.now() - started, `${path}, read ${round}`).toBeLessThan(5_000);
         expect(page, `${path}, read ${round}`).toMatchObject({ outcome: "denied", source: `${site.origin}${path}`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin`, granted: [site.origin, dead] });
         expect(page.text, `${path}, read ${round}`).toBeUndefined();
       }
@@ -1062,6 +1080,28 @@ describe("navvi mcp, through an MCP client", () => {
     const took = Date.now() - started;
     expect(took).toBeGreaterThan(9_000);
     expect(took).toBeLessThan(18_000);
+  }, 60_000);
+
+  it.runIf(browser === "camoufox")("does not wait for a load when a redirect sends the tab out of the grant after a while", async () => {
+    const started = Date.now();
+    const page = await read(`${site.origin}/sub-late-leave`);
+    expect(page).toMatchObject({ outcome: "denied", source: `${site.origin}/sub-late-leave`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin` });
+    expect(page.text).toBeUndefined();
+    // Two seconds for the redirect to come, and no ten for a page that cannot load.
+    expect(Date.now() - started).toBeLessThan(7_000);
+    // A granted page that answers 403 is another matter: it is the page that was read, and it failed.
+    const forbidden = await read(`${site.origin}/sub-forbidden`);
+    expect(forbidden).toMatchObject({ outcome: "blocked", status: 403, source: `${site.origin}/sub-forbidden`, url: `${site.origin}/forbidden` });
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
+  it.runIf(browser === "camoufox")("gives the status of the last page when the tab is sent on twice", async () => {
+    const moved = await read(`${site.origin}/sub-twice`);
+    expect(moved).toMatchObject({ outcome: "complete", status: 200, source: `${site.origin}/sub-twice`, url: `${site.origin}/tides`, title: "Tide table" });
+    const failing = await read(`${site.origin}/sub-twice-broken`);
+    expect(failing).toMatchObject({ outcome: "blocked", status: 500, source: `${site.origin}/sub-twice-broken`, url: `${site.origin}/broken` });
+    expect(failing.text).toBeUndefined();
   }, 60_000);
 
   it("reads the page a page sends the tab to inside the grant, and says when that page fails", async () => {

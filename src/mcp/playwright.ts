@@ -144,19 +144,32 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
     for (let attempt = 1; attempt <= CAPTURE_ATTEMPTS && content === undefined; attempt++) {
       // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
       await options.quiet();
-      if (sentOn !== undefined) {
-        // The gateway has refused an address outside the grant, and the tab does not go there: nothing is waited for.
-        const outside = documents.find((document) => !options.granted(document));
-        if (outside !== undefined) return failed("the page sent the tab to an address outside the grant");
+      /** The navigation the page started that the answer and the text are of; a newer one means both are taken again. */
+      let settled: Request | undefined;
+      while (sentOn !== settled) {
+        settled = sentOn;
+        // A page that is still sending the tab on when the limit has passed is not read.
+        if (deadline !== undefined && Date.now() >= deadline) return failed("the page kept sending the tab to another address");
         // The text is taken from the page the tab was sent to once that page has loaded, as it is from a page that was asked for.
         deadline ??= Date.now() + SENT_ON_TIMEOUT_MS;
-        while (!arrived && Date.now() < deadline) await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
-        if (!arrived) return failed("the page sent the tab to another address, and that address had not loaded");
+        for (;;) {
+          // The gateway has refused an address outside the grant, and the tab does not go there: nothing is waited for.
+          // Looked for on every turn, because a redirect can name such an address after the wait began.
+          const outside = documents.find((document) => !options.granted(document));
+          if (outside !== undefined) return { ...failed("the page sent the tab to an address outside the grant"), url: outside };
+          if (arrived && sentOn === settled) break;
+          if (Date.now() >= deadline) return failed("the page sent the tab to another address, and that address had not loaded");
+          settled = sentOn;
+          await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
+        }
         // After redirects the document is the answer to the last request of the navigation, not to the first.
-        const answer = await within((sentOnLast ?? sentOn).response(), CAPTURE_TIMEOUT_MS);
+        const last = sentOnLast;
+        const answer = last === undefined ? null : await within(last.response(), CAPTURE_TIMEOUT_MS);
         sentOnAnswer = answer === null ? null : { url: answer.url(), status: answer.status() };
+        // The page that loaded may send the tab on again while the browser goes quiet: then this is done once more, within the same limit.
         await options.quiet();
       }
+      const taking = sentOn;
       let timer: NodeJS.Timeout | undefined;
       try {
         // One evaluation gives the address, the title, the text and the links, so they are of one document.
@@ -167,7 +180,7 @@ export async function startPlaywright(options: DriverOptions, pins: BrowserPins)
         });
         const taken = parsePageContent(await Promise.race([answer, late]));
         // The page sent the tab on while the text was taken: the text is the old page's, so it is taken again.
-        if (sentOn !== undefined && !arrived) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
+        if (sentOn !== taking || (sentOn !== undefined && !arrived)) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
         content = taken;
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.
