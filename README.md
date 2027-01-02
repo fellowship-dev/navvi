@@ -93,11 +93,10 @@ versions in both download commands: without one, `npx` takes the newest release,
 and navvi does not look for the browser build that release downloads. When the
 browser is missing, navvi's error is one line that names the pinned download command.
 
-Two warnings are expected. npm 12 says it blocked the install scripts of navvi and
-agent-browser: leave them blocked. The pinned commands download the browsers, and
-agent-browser finds the program in its own package when it runs. Playwright says to
-install your project's dependencies first: there is no project here, and the
-download goes on.
+npm 12 may report that it blocked the install scripts of navvi and agent-browser.
+Leave them blocked: the pinned commands download the browsers, and agent-browser
+finds the program in its own package when it runs. The Chromium download may also
+print a Playwright warning about project dependencies. The download goes on.
 
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
@@ -231,8 +230,7 @@ In an MCP client's configuration:
 ```
 
 For Chromium, run `npx playwright@1.60.0 install chromium` in place of the Camoufox
-download above and add `"--browser", "chromium"` to `args`. A site on your own machine needs its host named too. With these `args`
-Chromium reads `http://127.0.0.1:3000` and no other port of that host:
+download above and add `"--browser", "chromium"` to `args`. If your site is already running at `http://127.0.0.1:3000`, use these `args`:
 
 ```json
 "args": ["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", "http://127.0.0.1:3000", "--allow-private-host", "127.0.0.1"]
