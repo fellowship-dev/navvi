@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -77,17 +77,24 @@ function makeStub(): Stub {
   writeFileSync(join(pkg, "dist/bin/cli.js"), "");
   const boxFile = (id: string) => join(dir, "boxes", `${id}.json`);
   const box = (id: string) => JSON.parse(readFileSync(boxFile(id), "utf8")) as StubBox;
+  /** Written whole or not at all: the stand-in reads these files while a test runs. */
+  let parts = 0;
+  const put = (file: string, value: unknown): void => {
+    const part = join(dir, `test-${++parts}.part`);
+    writeFileSync(part, JSON.stringify(value));
+    renameSync(part, file);
+  };
   return {
     dir,
     command,
-    plan: (plan) => writeFileSync(join(dir, "plan.json"), JSON.stringify(plan)),
+    plan: (plan) => put(join(dir, "plan.json"), plan),
     calls: () =>
       existsSync(join(dir, "calls.jsonl"))
         ? readFileSync(join(dir, "calls.jsonl"), "utf8").trim().split("\n").map((line) => (JSON.parse(line) as string[]).slice(3))
         : [],
     boxes: () => (existsSync(join(dir, "boxes")) ? readdirSync(join(dir, "boxes")).map((file) => box(file.replace(/\.json$/, ""))) : []),
     box,
-    rewrite: (id, change) => writeFileSync(boxFile(id), JSON.stringify({ ...box(id), ...change })),
+    rewrite: (id, change) => put(boxFile(id), { ...box(id), ...change }),
     asked: (id) => (existsSync(join(dir, `rpc-${id}.log`)) ? readFileSync(join(dir, `rpc-${id}.log`), "utf8").trim().split("\n") : []),
     argv: (id) => JSON.parse(readFileSync(join(dir, `argv-${id}.json`), "utf8")) as string[],
     secret: (id) => readFileSync(join(dir, `secret-${id}`), "utf8"),

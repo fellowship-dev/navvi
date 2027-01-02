@@ -22,7 +22,7 @@
 // `navvi mcp`, run on this machine, so a test can go through a real browser.
 import { spawn } from "node:child_process";
 import { createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomUUID } from "node:crypto";
-import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { dirname, join, resolve } from "node:path";
@@ -45,7 +45,13 @@ const boxFile = (id) => join(state, "boxes", `${id}.json`);
 const held = async (name) => {
   while (!existsSync(join(state, `release-${name}`))) await new Promise((tick) => setTimeout(tick, 25));
 };
-const save = (box) => (mkdirSync(join(state, "boxes"), { recursive: true }), writeFileSync(boxFile(box.id), JSON.stringify(box)));
+/** Written whole or not at all: a test reads these records while the stand-in runs. */
+const save = (box) => {
+  mkdirSync(join(state, "boxes"), { recursive: true });
+  const part = join(state, `box-${box.id}-${process.pid}.part`);
+  writeFileSync(part, JSON.stringify(box));
+  renameSync(part, boxFile(box.id));
+};
 /** Where a path "in the box" is kept on this machine. */
 const inBox = (id, path) => join(state, "files", id, path.replace(/^\/+/, ""));
 
