@@ -229,9 +229,22 @@ describe("a box that cannot be launched", () => {
     const token = "pAt_9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc";
     stub.plan({ upFails: `upstream refused: token=${token} (authorization: Bearer ${token})` });
     const result = await blocked();
-    expect(result.reason).toContain("upstream refused: token=[removed]");
+    expect(result.reason).toContain("upstream refused: token= [the rest of this line was removed]. Pylot has no box");
     expect(JSON.stringify(result)).not.toContain(token);
     expect(JSON.stringify(result)).not.toContain(token.slice(0, 16));
+    // A short value in a quoted field, as a JSON body would carry it: gone from the result and from what goes to stderr.
+    stub.plan({ upFails: 'the Worker answered 403 {"message":"denied","api_key":"k-123","session":"zq-77"}' });
+    const asked = request();
+    const named = provider(stub);
+    const quoted = await new Relay({ grant: GRANT, start: () => named.launch(asked) }).navigate({ operation: "read", url: "https://example.com/" });
+    for (const said of [quoted.reason ?? "", asked.lines.join("\n")]) {
+      expect(said).toContain('the Worker answered 403 {"message":"denied","api_key": [the rest of this line was removed]. Pylot has no box');
+      expect(said).not.toContain("k-123");
+      expect(said).not.toContain("zq-77");
+    }
+    expect(plain(`'password' = hunter2 and more`)).toBe("'password' = [the rest of this line was removed]");
+    // What only mentions a credential stays: this is Pylot's own message for a wrong operator token.
+    expect(plain("The Worker did not accept this operator token, or the origin is wrong")).toBe("The Worker did not accept this operator token, or the origin is wrong");
     // A box's id is not taken out, and a long key with no label is.
     expect(plain(`box 1d96dcbf-4e61-44d9-8da4-efbab1dd3c51 said ${token}\nsecond line`)).toBe("box 1d96dcbf-4e61-44d9-8da4-efbab1dd3c51 said [removed] second line");
   });
@@ -623,9 +636,12 @@ describe("close", () => {
 
   it("says the lease ended the box when the lease, not the close, is what Pylot recorded", async () => {
     const session = await provider(stub).launch(request());
+    // The lease is over and Pylot is stopping the box: the first look finds it stopping, the second finds the stop recorded.
     stub.rewrite(session.id, { state: "terminating" });
-    setTimeout(() => stub.rewrite(session.id, { state: "terminated", stoppedAt: "2027-01-02T07:40:03.000Z", endReason: "lease_expired" }), 700);
+    stub.plan({ settles: { state: "terminated", stoppedAt: "2027-01-02T07:40:03.000Z", endReason: "lease_expired" } });
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    expect(commands(stub).filter((command) => command === "status").length).toBeGreaterThanOrEqual(3);
+    expect(commands(stub)).not.toContain("down");
     expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: "the box had ended before this close: Pylot recorded lease_expired at 2027-01-02T07:40:03.000Z (the caller asked to close)", closedAt: "2027-01-02T07:40:03.000Z", browser: "ended" });
   });
 

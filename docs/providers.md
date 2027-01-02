@@ -284,9 +284,11 @@ a public key. No credential of this machine: the operator's token stays with
 the `pylot` command, which does not pass it on to the box. What Pylot says
 when a command fails is repeated in messages and receipts as one short line.
 As a precaution, three things are taken out of it first: a value after
-`bearer` or `basic`, a value labelled as a token, secret, password or key,
-and any unbroken run of 32 or more key-like characters that is not a box's
-id. That is a filter on shapes, not a promise that no credential can pass.
+`bearer` or `basic`; everything after a field named like a credential
+(token, secret, password, key, authorization, credential, cookie, session)
+that is followed by `=` or `:`, quoted or not; and any unbroken run of 32 or
+more key-like characters that is not a box's id. That is a filter on shapes,
+not a promise that no credential can pass.
 
 **What was observed**, on January 2, 2027, from one machine with the `pylot`
 command, on made-up pages served inside the box by two servers, one granted

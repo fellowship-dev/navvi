@@ -92,15 +92,18 @@ type Cli = (args: string[], limitMs: number, stop?: AbortSignal) => Promise<Said
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
- * What another program said, made fit for a message or a receipt: one line,
- * cut short, and with anything that could be a credential taken out. A box's
- * id stays; any other long run of key-like characters does not.
+ * What another program said, made fit for a message, a receipt or a log: one
+ * line, cut short, and with what could be a credential taken out. Three shapes
+ * go: a value after `bearer` or `basic`; everything after a field that is
+ * named like a credential and is followed by `=` or `:`, quoted or not,
+ * whatever the value looks like; and any long run of key-like characters that
+ * is not a box's id.
  */
 export function plain(text: string): string {
   return text
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
     .replace(/\b(bearer|basic)\s+\S+/gi, "$1 [removed]")
-    .replace(/\b([\w-]*(?:token|secret|password|passwd|api[_-]?key|authorization)[\w-]*)(\s*[=:]\s*)\S+/gi, "$1$2[removed]")
+    .replace(/(["']?[\w-]*(?:token|secret|password|passwd|key|authorization|credential|cookie|session)[\w-]*["']?\s*[=:]).*$/i, "$1 [the rest of this line was removed]")
     .replace(/[A-Za-z0-9_+=-]{32,}/g, (run) => (UUID.test(run) ? run : "[removed]"))
     .trim()
     .slice(0, 300);
@@ -419,7 +422,12 @@ class PylotSession implements HostedSession {
       browser: "unknown",
     });
     try {
-      rmSync(this.box.stage, { recursive: true, force: true });
+      // The copy on this machine goes first, and a failure to remove it does not keep the box from being stopped.
+      try {
+        rmSync(this.box.stage, { recursive: true, force: true });
+      } catch {
+        // It stays in the temporary directory.
+      }
       let seen = await look(this.cli, this.id, this.waits.controlMs);
       // A box whose lease is over is stopped a few seconds later: wait for the record of it.
       const waited = Date.now();
@@ -554,7 +562,11 @@ export function pylot(options: PylotOptions): HostedProvider {
         request.log(`${PYLOT}: box ${id} was started on ${request.account}; its lease ends at ${new Date(Date.parse(record.expiresAt!)).toISOString()}`);
         return new PylotSession(id, request.account, box, request, cli, command, waits, options.browserDownload(request.browser), options.now ?? Date.now);
       } catch (error) {
-        rmSync(stage, { recursive: true, force: true });
+        try {
+          rmSync(stage, { recursive: true, force: true });
+        } catch {
+          // The copy stays in the temporary directory; the failure that is passed on is the launch's.
+        }
         throw error;
       }
     },

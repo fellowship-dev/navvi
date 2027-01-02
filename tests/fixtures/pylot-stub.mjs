@@ -248,6 +248,12 @@ async function main(argv) {
   const box = load(args[0]);
   if (command === "status") {
     if (plan.statusFails) fail(plan.statusFails);
+    // `settles`: a box that is stopping is recorded as stopped, with these fields, from the second time it is looked at.
+    if (plan.settles && box.state === "terminating") {
+      box.looks = (box.looks ?? 0) + 1;
+      if (box.looks >= 2) Object.assign(box, plan.settles);
+      save(box);
+    }
     const { turns: _turns, ...record } = box;
     return console.log(JSON.stringify({ ...record, remainingSeconds: box.state === "ready" ? Math.max(0, Math.floor((Date.parse(box.expiresAt) - Date.now()) / 1000)) : 0 }));
   }
