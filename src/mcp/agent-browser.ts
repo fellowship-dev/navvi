@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromiumExecutablePath } from "../browser/launch.js";
 import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
-import { DriverError, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
+import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
 import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
@@ -30,13 +30,21 @@ import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
  * machine cannot add a route around the gateway.
  */
 
+/** Chromium sends loopback requests direct unless its proxy bypass list says otherwise. */
+export const LOOPBACK_THROUGH_PROXY = "<-loopback>";
+/**
+ * The Chromium switches that hold WebRTC to the proxy. WebRTC does not use an
+ * HTTP proxy; with these it sends nothing over a route that is not proxied. They
+ * can only be given when a browser starts, so a browser navvi did not start
+ * must already carry them; see `attach.ts`.
+ */
+export const WEBRTC_POLICY_SWITCH = "--webrtc-ip-handling-policy";
+export const WEBRTC_HELD_ARGS = [`${WEBRTC_POLICY_SWITCH}=disable_non_proxied_udp`, "--force-webrtc-ip-handling-policy"] as const;
+
 /** Chromium switches that leave the proxy as the only route and keep the browser from calling home. */
 const CHROMIUM_ARGS = [
-  // Chromium sends loopback requests direct unless told otherwise.
-  "--proxy-bypass-list=<-loopback>",
-  // WebRTC does not use an HTTP proxy; without a proxied route it sends nothing.
-  "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-  "--force-webrtc-ip-handling-policy",
+  `--proxy-bypass-list=${LOOPBACK_THROUGH_PROXY}`,
+  ...WEBRTC_HELD_ARGS,
   "--disable-quic",
   "--disable-background-networking",
   "--disable-component-update",
@@ -48,7 +56,8 @@ const COMMAND_TIMEOUT_MS = 60_000;
 /** The statuses a browser follows to another address. */
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 /** agent-browser closes an idle browser by itself, so one that outlives its server does not stay. */
-const IDLE_TIMEOUT = "5m";
+export const IDLE_TIMEOUT_MS = 5 * 60_000;
+const IDLE_TIMEOUT = `${IDLE_TIMEOUT_MS / 60_000}m`;
 /** Where Chromium is when a navigation got no page to show. */
 const ERROR_PAGE = "chrome-error:";
 
@@ -62,8 +71,8 @@ const ERROR_PAGE = "chrome-error:";
  * script, it runs inside the page: a page can write such a line itself, which
  * only makes its own read `partial`. A worker has no such script.
  */
-const SOCKET_NOTE = "navvi-websocket ";
-const NOTE_SOCKETS = `(() => {
+export const SOCKET_NOTE = "navvi-websocket ";
+export const NOTE_SOCKETS = `(() => {
   const note = console.debug.bind(console);
   window.WebSocket = new Proxy(window.WebSocket, {
     construct(target, args, newTarget) {
@@ -151,9 +160,11 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     return reply;
   }
 
-  async function close(): Promise<void> {
-    await one(["close"]).catch(() => undefined);
+  async function close(): Promise<BrowserFate> {
+    const reply = await one(["close"]).catch(() => undefined);
     await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
+    // Only agent-browser's own word counts as the end of the browser.
+    return reply?.success === true ? "ended" : "unknown";
   }
 
   // The browser must show the page only the gateway serves before it is given anything else.

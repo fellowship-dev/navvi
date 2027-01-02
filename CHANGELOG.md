@@ -14,6 +14,15 @@ One compiler, Jev first.
   another origin for as it loads is in the result. An
   input field the tool does not have is an input error. Chromium is driven by agent-browser 0.45.1 (Apache-2.0), Camoufox
   by Playwright; the server is built on `@modelcontextprotocol/sdk` 1.32.3 (MIT).
+- **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
+  is no default provider and no fallback. `local-process`, the browser the
+  server starts itself, is the one built in, and behaves as before.
+  [docs/providers.md](docs/providers.md) is the contract a provider meets
+  (launch, ready, endpoint, reconnect, expiry, close) and `close` now returns a
+  receipt: who ended the session, when, why, and what became of the browser.
+  The server can read through a Chromium it did not launch, given its DevTools
+  endpoint, under the same grant; it refuses to attach where the grant cannot be
+  shown to hold. No provider for a hosted browser is included.
 - **One compile core.** `navvi "<prompt>" <url>` and `navvi make` now compile a
   page template through the same code (`src/compile/template.ts`): declared data
   first (JSON-LD, meta), then the page's own JSON payloads, then DOM candidates

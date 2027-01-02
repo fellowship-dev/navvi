@@ -766,7 +766,7 @@ describe("navvi mcp, before anything starts", () => {
   it("prints the usage for --help and starts nothing", async () => {
     const result = await cli(["mcp", "--help"]);
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain("navvi mcp --allow-origin <origin>");
+    expect(result.stdout).toContain("navvi mcp --provider local-process --allow-origin <origin>");
     expect(result.stderr).toBe("");
   });
 });

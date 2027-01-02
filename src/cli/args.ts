@@ -37,6 +37,8 @@ export interface McpArgs {
   allowOrigins: string[];
   allowPrivateHosts: string[];
   browser: BrowserName | undefined;
+  /** `--provider`, as written. There is no default. */
+  provider: string | undefined;
   headed: boolean;
 }
 
@@ -389,7 +391,7 @@ function parseSecretsArgs(argv: readonly string[], args: CliArgs): CliArgs {
  */
 function parseMcpArgs(argv: readonly string[], args: CliArgs): CliArgs {
   args.command = "mcp";
-  const out: McpArgs = { allowOrigins: [], allowPrivateHosts: [], browser: undefined, headed: false };
+  const out: McpArgs = { allowOrigins: [], allowPrivateHosts: [], browser: undefined, provider: undefined, headed: false };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
@@ -400,7 +402,7 @@ function parseMcpArgs(argv: readonly string[], args: CliArgs): CliArgs {
       else out.headed = true;
       continue;
     }
-    if (!["--allow-origin", "--allow-private-host", "--browser"].includes(flag)) {
+    if (!["--allow-origin", "--allow-private-host", "--browser", "--provider"].includes(flag)) {
       throw new Error(token.startsWith("--") ? `navvi mcp does not take ${flag}` : `navvi mcp: unexpected "${token}"; origins are given with --allow-origin`);
     }
     let value: string;
@@ -414,7 +416,11 @@ function parseMcpArgs(argv: readonly string[], args: CliArgs): CliArgs {
     }
     if (flag === "--allow-origin") out.allowOrigins.push(...list(value));
     else if (flag === "--allow-private-host") out.allowPrivateHosts.push(...list(value));
-    else out.browser = oneOf(flag, value, BROWSERS);
+    else if (flag === "--provider") {
+      // One provider per server: a second one would be a fallback.
+      if (out.provider !== undefined) throw new Error("--provider was given twice; a server has one provider");
+      out.provider = value;
+    } else out.browser = oneOf(flag, value, BROWSERS);
   }
   args.mcpCommand = out;
   return args;
@@ -546,7 +552,7 @@ export function usage(): string {
        navvi heuristics [<id>] [--json]
        navvi secrets seal --name <n> --from gopass:<entry>|env:<VAR>|file:<json> ... [--out <file>]
        navvi secrets list [--in <file>]
-       navvi mcp --allow-origin <origin> ... [--browser camoufox|chromium]
+       navvi mcp --provider local-process --allow-origin <origin> ... [--browser camoufox|chromium]
 
 Compile it once so you never drive it again. Prompt in, JSON out; the second
 run replays the compiled scraper with zero model calls and heals drift.
@@ -583,6 +589,9 @@ Commands
                             given with --allow-origin (exact scheme, host and port; repeatable; there is
                             no default), and every result says complete, partial, denied or blocked.
                             --allow-private-host <host> is needed for a local or private origin.
+                            --provider <name> says where the browser runs and is required: there is no
+                            default and no fallback. local-process is a browser this server starts on this
+                            machine. See docs/providers.md.
                             --browser and --headed as below. Takes no other flag.
 
 Input

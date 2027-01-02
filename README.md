@@ -208,7 +208,7 @@ pages. It has one tool, and it reaches only the origins you start it with.
 ```bash
 npm install -g navvi
 npx camoufox-js@0.12.0 fetch
-navvi mcp --allow-origin https://example.com
+navvi mcp --provider local-process --allow-origin https://example.com
 ```
 
 In an MCP client's configuration:
@@ -218,7 +218,7 @@ In an MCP client's configuration:
   "mcpServers": {
     "navvi": {
       "command": "navvi",
-      "args": ["mcp", "--allow-origin", "https://example.com", "--allow-origin", "https://docs.example.com"]
+      "args": ["mcp", "--provider", "local-process", "--allow-origin", "https://example.com", "--allow-origin", "https://docs.example.com"]
     }
   }
 }
@@ -232,13 +232,20 @@ nothing is read:
 |---|---|---|
 | `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
 | `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
-| `close` | | Ends the browser. The next `read` starts a new one. |
+| `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. The next `read` starts a new one. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
 or takes a selector, and no tool the client does not see. The server reads each
 page's text and links with one script of its own, the same for every page. In
 Chromium a second fixed script notes the origin of each WebSocket a page or a
 frame opens, because agent-browser does not list those among a page's requests.
+
+**The provider.** `--provider` says where the browser runs, and it is
+required: there is no default provider and no fallback to another one.
+`local-process` is the one built in, a browser the server starts on this
+machine and ends itself. [docs/providers.md](docs/providers.md) is the contract
+every provider meets, and says how navvi attaches to a browser it did not
+start and when it refuses to.
 
 **The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
 `https://example.com` does not cover `http://example.com`,
