@@ -29,7 +29,7 @@ import { cli, connectTestRemote, deadOrigin, fakeSession, listen, madeUpPages, R
 
 let outsider: Site;
 let site: Site;
-/** Answers held until the worker of `/worker` or `/shared-worker` has made all its requests. */
+/** Answers held until the service worker of `/worker` has made both its requests. */
 const afterWorker: Array<() => void> = [];
 
 const pages = madeUpPages(() => outsider, afterWorker);
