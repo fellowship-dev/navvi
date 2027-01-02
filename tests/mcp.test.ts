@@ -1051,6 +1051,15 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
+  it("holds a shared worker to the grant too, in each way a worker can ask", async () => {
+    const page = await read(`${site.origin}/shared-worker`);
+    expect(page).toMatchObject({ source: `${site.origin}/shared-worker`, title: "Shared worker" });
+    // The worker ran to its end, and each way reached its own origin after the other origin was asked the same way.
+    expect(site.seen).toEqual(expect.arrayContaining(["GET /shared-part.js", "GET /shared-fetch", "UPGRADE /shared-socket", "GET /shared-events", "GET /shared-worker-ran"]));
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+  }, 60_000);
+
   it("reports a refused WebSocket, when it is the only thing the page asked another origin for", async () => {
     const page = await read(`${site.origin}/sub-ws`);
     expect(page).toMatchObject({ outcome: "partial", title: "Socket", reason: expect.stringContaining("outside the grant") });
