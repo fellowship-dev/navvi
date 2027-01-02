@@ -1,4 +1,4 @@
-import type { Page, Request } from "playwright";
+import type { Page, Request, Response } from "playwright";
 import { launch, type LaunchedBrowser } from "../browser/launch.js";
 import { missingBrowserMessage, type BrowserPins } from "../browser/relaunch.js";
 import type { BrowserName } from "../input/schema.js";
@@ -121,15 +121,58 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
   /** The last request of that navigation: `sentOn` itself, or the last redirect after it. Its answer is the document's. */
   let sentOnLast: Request | undefined;
   let onSentOn: () => void = () => undefined;
-  /** How many times the tab has changed what it shows, and how many it had when the page sent it on. */
-  let commits = 0;
-  let commitsWhenSent = 0;
-  /** The tab has shown something newer than the page that sent it on, and a load has finished since. */
-  let arrived = false;
+  /** How many loads the tab has reported. */
+  let loads = 0;
+  /** For each navigation whose document the tab has shown, named by its first request: how many loads had been reported when it was shown. */
+  const shownAt = new WeakMap<Request, number>();
+  /** The question that is open now: which request the next document the tab shows is the answer to. */
+  let expecting: Promise<Response | null>;
+  /**
+   * Which request a document is the answer to is asked of Playwright, which keeps the two together. The order of
+   * the reports does not say: the browser reports requests and documents on two paths, and a request that takes the
+   * tab away can be reported before the document and the load of the page that made it. A load counted from the
+   * moment of that request was then the sender's own, and the page the tab was sent to was read before it had loaded.
+   *
+   * One question waits for the next document at a time. It is asked before that document is shown, here and again
+   * as each document is shown, so none is missed. Playwright answers it once the document is shown and it has looked
+   * up that document's response, so none is left waiting for a load that does not come; for that moment the answer
+   * of one document can still be on its way while the question about the next is open. No time limit: nothing waits
+   * for an answer but a read, which has its own.
+   */
+  function expectDocument(): void {
+    const asked = page.waitForNavigation({ waitUntil: "commit", timeout: 0 });
+    expecting = asked;
+    asked.catch(() => {
+      // A navigation that failed showed no document, so nothing asked again for it. A tab that is gone is not asked.
+      if (expecting === asked && !page.isClosed()) expectDocument();
+    });
+  }
+  expectDocument();
+  /** The tab has shown the page it was last sent to by a page, and has reported a load since. Documents and loads are reported on one path, in the order they happened. */
+  const arrived = (): boolean => {
+    const then = sentOn === undefined ? undefined : shownAt.get(sentOn);
+    return then !== undefined && loads > then;
+  };
   page.on("framenavigated", (frame) => {
     if (frame !== page.mainFrame()) return;
-    commits += 1;
     awaited = undefined;
+    // The question that was open is about this document. The next is asked before anything else is reported.
+    const answer = expecting;
+    const then = loads;
+    expectDocument();
+    answer.then(
+      (response) => {
+        // No response: the address changed inside one document, or the document is the answer to no request the tab still had.
+        if (response === null) return;
+        let first = response.request();
+        for (let before = first.redirectedFrom(); before !== null; before = first.redirectedFrom()) first = before;
+        shownAt.set(first, then);
+      },
+      () => undefined,
+    );
+  });
+  page.on("load", () => {
+    loads += 1;
   });
   if (socketNote !== undefined) {
     page.on("console", (message) => {
@@ -137,9 +180,6 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       if (line.startsWith(socketNote)) requests.push(line.slice(socketNote.length));
     });
   }
-  page.on("load", () => {
-    if (commits > commitsWhenSent) arrived = true;
-  });
   page.on("request", (request) => {
     requests.push(request.url());
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
@@ -148,8 +188,6 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       if (documents.length > 0 && request.redirectedFrom() === null) {
         sentOn = request;
         sentOnLast = request;
-        commitsWhenSent = commits;
-        arrived = false;
         onSentOn();
       } else if (sentOn !== undefined) {
         // A redirect of the navigation the page started: the document is the answer to its last request.
@@ -236,7 +274,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
           // Looked for on every turn, because a redirect can name such an address after the wait began.
           const outside = documents.find((document) => !options.granted(document));
           if (outside !== undefined) return { ...failed("the page sent the tab to an address outside the grant"), url: outside };
-          if (arrived && sentOn === settled) break;
+          if (arrived() && sentOn === settled) break;
           if (Date.now() >= deadline) return failed("the page sent the tab to another address, and that address had not loaded");
           settled = sentOn;
           await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
@@ -259,7 +297,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
         });
         const taken = parsePageContent(await Promise.race([answer, late]));
         // The page sent the tab on while the text was taken: the text is the old page's, so it is taken again.
-        if (sentOn !== taking || (sentOn !== undefined && !arrived)) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
+        if (sentOn !== taking || (sentOn !== undefined && !arrived())) throw new Error("the page sent the tab to another address, and the tab has not arrived there");
         content = taken;
       } catch (error) {
         // The tab changed document under the question. It is asked once more, when the browser is quiet again.
