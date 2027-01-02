@@ -105,6 +105,12 @@ const BACKLOG = 511;
  * connection more than it is told and macOS up to half as many more, so this covers all that waited when the limit passed.
  */
 export const QUIET_LIMIT_TURNS = 2 * BACKLOG;
+/**
+ * For each this many open connections, one more turn has to bring nothing new. A turn can end after the first 1,024
+ * sockets that are ready, and the next one reads the others. Only half of that, because a connection from the browser can
+ * have another one to its site, and half again to leave room for the process's own.
+ */
+export const SOCKETS_PER_TURN = 250;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
@@ -113,16 +119,17 @@ const TLS_HANDSHAKE = 22;
 
 type Verdict = { ok: true; address: string } | { ok: false; status: 403 | 502 };
 
-/** The gateway's time limits; a test shortens them. */
+/** The gateway's limits; a test shortens them. */
 export interface GatewayTimes {
   resolveTimeoutMs?: number;
   firstByteMs?: number;
   quietMs?: number;
   quietLimitMs?: number;
+  quietLimitTurns?: number;
 }
 
 export async function startGateway(grant: Grant, resolve: HostResolver = defaultResolver, times: GatewayTimes = {}): Promise<Gateway> {
-  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS } = times;
+  const { resolveTimeoutMs = RESOLVE_TIMEOUT_MS, firstByteMs = FIRST_BYTE_TIMEOUT_MS, quietMs = QUIET_MS, quietLimitMs = QUIET_LIMIT_MS, quietLimitTurns = QUIET_LIMIT_TURNS } = times;
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
@@ -338,11 +345,12 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
         }
         // When this process stood still, the timer can run before what arrived meanwhile is read. The event loop reads
         // the sockets between a timer and the next `setImmediate`; only when that brought nothing is the browser quiet.
-        // One turn reads up to 1,023 sockets that are ready, many more than a browser opens to its proxy.
         const before = arrivals;
-        await new Promise((done) => setImmediate(done));
+        let empty = 0;
+        do await new Promise((done) => setImmediate(done));
+        while (arrivals === before && ++empty <= sockets.size / SOCKETS_PER_TURN);
         if (arrivals === before) return;
-        if (Date.now() - called >= quietLimitMs && ++turnsPastLimit >= QUIET_LIMIT_TURNS) return;
+        if (Date.now() - called >= quietLimitMs && ++turnsPastLimit >= quietLimitTurns) return;
       }
     },
     close: () =>

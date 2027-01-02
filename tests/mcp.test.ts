@@ -10,7 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTes
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { robotsHeaderIn } from "../src/mcp/agent-browser.js";
-import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_LIMIT_TURNS, QUIET_MS, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
+import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_LIMIT_TURNS, QUIET_MS, RESOLVE_TIMEOUT_MS, SOCKETS_PER_TURN, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent, withRobotsHeader } from "../src/mcp/page.js";
@@ -112,19 +112,12 @@ function tunnel(gateway: Gateway, endpoint: string, path = "/tides"): Promise<{ 
 
 /**
  * Holds this process, the gateway's own, still while another one connects to the gateway's port, once for each URL, and
- * sends its request; for an empty URL it only connects. Nothing runs here until that process has ended, so all of it
- * waits on the port, unread.
+ * sends its request; for an empty URL it only connects. It ends when the system shows all of that waiting on the port,
+ * with what the test has sent on a connection of its own. Nothing runs here until then, so all of it is unread.
  */
-function standStill(gateway: Gateway, urls: string[]): void {
-  const script = `
-    const [port, ...urls] = process.argv.slice(1);
-    let left = urls.length;
-    const sent = () => --left === 0 && process.exit(0);
-    for (const url of urls) {
-      const socket = require("node:net").connect(Number(port), "127.0.0.1", () =>
-        url === "" ? sent() : socket.write("GET " + url + " HTTP/1.1\\r\\nHost: " + new URL(url).host + "\\r\\n\\r\\n", sent));
-    }`;
-  execFileSync(process.execPath, ["-e", script, new URL(gateway.url).port, ...urls], { timeout: 30_000 });
+function standStill(gateway: Gateway, urls: string[], own?: { client: number; bytes: number }): void {
+  const args = [resolve(REPO, "tests/stand-still.mjs"), new URL(gateway.url).port, own === undefined ? "-" : `${own.client}:${own.bytes}`, ...urls];
+  execFileSync(process.execPath, args, { timeout: 30_000 });
 }
 
 /** Lets the event loop go round: sockets are read, and what waits for that goes on. No time passes on a test's clock. */
@@ -354,8 +347,20 @@ describe("the gateway", () => {
   });
 
   describe("when its own process has stood still", () => {
+    /** To where a real timer could run. Never in the middle of reading sockets: a `setImmediate` from there comes before they are read again. */
+    const outOfCallback = () => turns(1);
+    /** A connection of the test's own that the gateway has accepted: it has answered on it. */
+    const accepted = async (stood: Gateway) => {
+      const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
+      onTestFinished(() => void socket.destroy());
+      const answered = new Promise((done, failed) => socket.once("data", done).once("error", failed));
+      socket.write(`GET ${CANARY_URL} HTTP/1.1\r\nHost: navvi-gateway.invalid\r\n\r\n`);
+      await answered;
+      await outOfCallback();
+      return socket;
+    };
     /** A gateway with 200 ms of quiet and a limit of 1,000, and what it did, in order: read a request, by its name, or said it is quiet. */
-    const still = async () => {
+    const still = async (quietLimitTurns?: number) => {
       testClock();
       const order: string[] = [];
       const names = ["one", ...Array.from({ length: 119 }, (_, index) => `other-${index}`)];
@@ -366,9 +371,10 @@ describe("the gateway", () => {
           // Refused, so nothing is connected.
           return ["127.0.0.1"];
         },
-        { quietMs: 200, quietLimitMs: 1_000 },
+        { quietMs: 200, quietLimitMs: 1_000, quietLimitTurns },
       );
       onTestFinished(() => stood.close());
+      await outOfCallback();
       const quiet = stood.quiet().then(() => void order.push("quiet"));
       return { stood, order, quiet, urls: names.map((name) => `http://${name}.example/`) };
     };
@@ -390,16 +396,10 @@ describe("the gateway", () => {
 
     it("reads a request that was waiting on a connection opened before", async () => {
       const { stood, order, quiet, urls } = await still();
-      const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
-      onTestFinished(() => void socket.destroy());
-      // An answer on it shows that the gateway has accepted it.
-      socket.write(`GET ${CANARY_URL} HTTP/1.1\r\nHost: navvi-gateway.invalid\r\n\r\n`);
-      await new Promise((done) => socket.once("data", done));
-      // Out of the socket's own callback: a real timer never runs in the middle of reading sockets, and neither may the test's.
-      await turns();
-      // Handed to the system at once, and delivered while this process stands still: it has not read it.
-      socket.write(`GET ${urls[0]} HTTP/1.1\r\nHost: one.example\r\n\r\n`);
-      standStill(stood, []);
+      const socket = await accepted(stood);
+      const request = `GET ${urls[0]} HTTP/1.1\r\nHost: one.example\r\n\r\n`;
+      socket.write(request);
+      standStill(stood, [], { client: socket.localPort!, bytes: Buffer.byteLength(request) });
       vi.advanceTimersByTime(200);
       await turns();
       expect(order).toEqual(["one"]);
@@ -433,25 +433,36 @@ describe("the gateway", () => {
       expect(order.at(-1)).toBe("quiet");
     });
 
-    it("says it is quiet past its limit although something new arrives every time it looks", async () => {
-      const { stood, order, quiet } = await still();
-      const most = 2 * QUIET_LIMIT_TURNS;
-      // The gateway accepts one connection a turn. With these waiting, one more a turn keeps it from ever finding none.
-      standStill(stood, Array<string>(50).fill(""));
-      let asked = 0;
-      const ask = () => {
-        if (order.length > 0 || asked === most) return;
-        asked += 1;
-        const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
-        // Closed at once, so few are open at a time; it waits on the port all the same.
-        socket.on("error", () => undefined).on("connect", () => socket.destroy());
-        setImmediate(ask);
-      };
-      ask();
+    it("says it is quiet past its limit although every turn still brings something new", async () => {
+      const { stood, order, quiet, urls } = await still(20);
+      standStill(stood, urls.slice(0, 50));
       vi.advanceTimersByTime(1_000);
       await quiet;
-      // One before the first turn and one in each: it ended at its bound, not before, for want of something new.
-      expect(asked).toBe(QUIET_LIMIT_TURNS + 1);
+      // Each turn accepts one connection and reads the one before: after twenty, nineteen requests, and more are waiting.
+      expect(order.indexOf("quiet")).toBe(19);
+      // What it has when nothing is set covers the connections macOS can hold for the port, the longest queue, and the last one's request.
+      expect(QUIET_LIMIT_TURNS).toBeGreaterThan(1.5 * 511 + 1);
+    });
+
+    it("looks once more for every so many open connections, because one turn may not read them all", async () => {
+      const { stood, order, quiet } = await still();
+      // One after the other, so the queue of the port never fills; the last is accepted after them, so they are accepted too.
+      for (let open = 1; open < SOCKETS_PER_TURN; open += 1) {
+        const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
+        onTestFinished(() => void socket.destroy());
+        await new Promise((done, failed) => socket.once("connect", done).once("error", failed));
+      }
+      await accepted(stood);
+      let looked = 0;
+      const look = () => {
+        if (order.length > 0) return;
+        looked += 1;
+        setImmediate(look);
+      };
+      vi.advanceTimersByTime(200);
+      setImmediate(look);
+      await quiet;
+      expect(looked).toBe(2);
     });
   });
 });
