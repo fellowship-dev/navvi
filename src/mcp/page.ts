@@ -1,3 +1,4 @@
+import type { PageFacts } from "./driver.js";
 import { LIMITS } from "./navigator.js";
 
 /**
@@ -14,10 +15,14 @@ import { LIMITS } from "./navigator.js";
  * - The links are the rendered `a[href]` elements with an http or https
  *   address, in the order the document has them, each address resolved by the
  *   browser against the page and its `<base>`.
+ * - `page` is what the document says about itself (see `PageFacts`): its tags
+ *   in document order, a duplicate included, and its rendered headings. These
+ *   are attributes and text already in the document: nothing is requested.
  *
  * It cuts at the limits in `LIMITS` itself, so the whole of a very large page
  * never crosses over, and says what it cut: a length is measured before the
- * cut, not guessed from what is left. The address and the title come from the
+ * cut, not guessed from what is left. Of `page` it sends one item and one
+ * character more than the limit, and `parsePageContent` does the cut. The address and the title come from the
  * same document as the text. The answer is a JSON string.
  */
 export const READ_PAGE = `(() => {
@@ -33,7 +38,31 @@ export const READ_PAGE = `(() => {
     const label = squeeze(anchor.innerText || anchor.getAttribute("aria-label"));
     links.push({ text: label.slice(0, ${LIMITS.linkTextChars}), cut: label.length > ${LIMITS.linkTextChars}, url: String(anchor.href) });
   }
-  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, ${LIMITS.textChars}), textCut: text.length > ${LIMITS.textChars}, links, linksCut });
+  const upTo = (list, limit) => Array.from(list).slice(0, limit + 1);
+  const attribute = (element, name) => squeeze(element.getAttribute(name)).slice(0, ${LIMITS.tagChars} + 1);
+  const stated = (selector, name) => upTo(Array.from(document.querySelectorAll(selector)).map((tag) => attribute(tag, name)).filter(Boolean), ${LIMITS.tags});
+  const address = (element) => {
+    const href = squeeze(element.getAttribute("href"));
+    try { return (href && new URL(href, document.baseURI).href).slice(0, ${LIMITS.tagChars} + 1); } catch { return href.slice(0, ${LIMITS.tagChars} + 1); }
+  };
+  let page = null;
+  try {
+    const headings = [];
+    for (const heading of document.querySelectorAll("h1, h2, h3")) {
+      if (headings.length > ${LIMITS.headings}) break;
+      const said = rendered(heading) ? squeeze(heading.innerText) : "";
+      if (said) headings.push({ level: Number(heading.localName.slice(1)), text: said.slice(0, ${LIMITS.headingChars} + 1) });
+    }
+    page = {
+      language: attribute(document.documentElement, "lang"),
+      canonical: upTo(Array.from(document.querySelectorAll('link[rel~="canonical" i]')).map(address).filter(Boolean), ${LIMITS.tags}),
+      robotsTag: stated('meta[name="robots" i]', "content"),
+      alternates: upTo(Array.from(document.querySelectorAll('link[rel~="alternate" i][hreflang]')).map((tag) => ({ language: attribute(tag, "hreflang"), url: address(tag) })).filter((tag) => tag.language && tag.url), ${LIMITS.tags}),
+      headings,
+      words: (text.match(/\\S+/g) || []).length,
+    };
+  } catch {}
+  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, ${LIMITS.textChars}), textCut: text.length > ${LIMITS.textChars}, links, linksCut, page });
 })()`;
 
 export interface PageContent {
@@ -44,6 +73,72 @@ export interface PageContent {
   textCut: boolean;
   links: Array<{ text: string; url: string; cut: boolean }>;
   linksCut: boolean;
+  /** Undefined when the script could not read it. */
+  page?: PageFacts;
+}
+
+/**
+ * The script's `page`, checked field by field. What is not of the right type,
+ * or is empty, is left out as if the page had not stated it; what is over a
+ * limit is cut, and `cut` says so.
+ */
+function parsePageFacts(value: unknown): PageFacts | undefined {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+  const said = value as Record<string, unknown>;
+  const cut: string[] = [];
+  const shorten = (value: unknown, limit: number, what: string): string | undefined => {
+    if (typeof value !== "string" || value.trim() === "") return undefined;
+    if (value.length > limit) cut.push(`${what} was cut at ${limit} characters`);
+    return value.slice(0, limit);
+  };
+  /** The valid items up to the limit; undefined when there is none. */
+  const list = <T>(value: unknown, limit: number, what: string, item: (value: unknown) => T | undefined): T[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    if (value.length > limit) cut.push(`${what} were cut at ${limit}`);
+    const items = value.slice(0, limit).flatMap((one) => item(one) ?? []) as T[];
+    return items.length > 0 ? items : undefined;
+  };
+  const fields = (value: unknown): Record<string, unknown> => (typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {});
+
+  const language = shorten(said.language, LIMITS.tagChars, "the language");
+  const canonical = list(said.canonical, LIMITS.tags, "the canonical addresses", (one) => shorten(one, LIMITS.tagChars, "a canonical address"));
+  const robotsTag = list(said.robotsTag, LIMITS.tags, "the robots tags", (one) => shorten(one, LIMITS.tagChars, "a robots tag"));
+  const alternates = list(said.alternates, LIMITS.tags, "the alternates", (one) => {
+    const code = shorten(fields(one).language, LIMITS.tagChars, "an alternate's language");
+    const url = shorten(fields(one).url, LIMITS.tagChars, "an alternate's address");
+    return code !== undefined && url !== undefined ? { language: code, url } : undefined;
+  });
+  const headings = list<NonNullable<PageFacts["headings"]>[number]>(said.headings, LIMITS.headings, "the headings", (one) => {
+    const { level } = fields(one);
+    const text = shorten(fields(one).text, LIMITS.headingChars, "a heading's text");
+    return text !== undefined && (level === 1 || level === 2 || level === 3) ? { level, text } : undefined;
+  });
+  const words = Number.isSafeInteger(said.words) && (said.words as number) >= 0 ? (said.words as number) : undefined;
+  return {
+    ...(language !== undefined ? { language } : {}),
+    ...(canonical !== undefined ? { canonical } : {}),
+    ...(robotsTag !== undefined ? { robotsTag } : {}),
+    ...(alternates !== undefined ? { alternates } : {}),
+    ...(headings !== undefined ? { headings } : {}),
+    ...(words !== undefined ? { words } : {}),
+    ...(cut.length > 0 ? { cut: [...new Set(cut)] } : {}),
+  };
+}
+
+/**
+ * Adds the `X-Robots-Tag` header of the response the page was read from.
+ * `header` is its value, undefined when that response had none, and null when
+ * the browser did not say: then the result says "unknown", because an absent
+ * field means there was none.
+ */
+export function withRobotsHeader(page: PageFacts | undefined, header: string | undefined | null): { page?: PageFacts } {
+  if (page === undefined) return {};
+  if (header === null) return { page: { ...page, robotsHeader: "unknown" } };
+  // A header sent more than once arrives as one value, joined with a line break or a comma.
+  const value = (header ?? "").split("\n").map((part) => part.trim()).filter(Boolean).join(", ");
+  if (value === "") return { page };
+  const cut = value.length > LIMITS.tagChars ? [...(page.cut ?? []), `the robots header was cut at ${LIMITS.tagChars} characters`] : page.cut;
+  return { page: { ...page, robotsHeader: value.slice(0, LIMITS.tagChars), ...(cut !== undefined ? { cut } : {}) } };
 }
 
 /**
@@ -76,6 +171,8 @@ export function parsePageContent(answer: unknown): PageContent {
       if (typeof label === "string" && typeof url === "string") content.links.push({ text: label, url, cut: cut === true });
     }
   }
+  const page = parsePageFacts(said.page);
+  if (page !== undefined) content.page = page;
   return content;
 }
 

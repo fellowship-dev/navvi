@@ -9,7 +9,7 @@ import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaun
 import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
-import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
+import { parsePageContent, READ_PAGE, withoutFragment, withRobotsHeader } from "./page.js";
 
 /**
  * Chromium, driven by the agent-browser CLI (Apache-2.0, pinned in
@@ -106,6 +106,20 @@ function record(value: unknown): Record<string, unknown> {
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/** agent-browser keeps this many bytes of a response's headers, counts 48 for each header, and leaves the rest out without saying so. */
+const HEADERS_KEPT_BYTES = 16 * 1024;
+const HEADER_OVERHEAD_BYTES = 48;
+
+/** The robots header among the headers agent-browser recorded: undefined when there was none, null when they are not there or not all there. */
+export function robotsHeaderIn(headers: unknown): string | undefined | null {
+  if (typeof headers !== "object" || headers === null) return null;
+  const pairs = Object.entries(headers);
+  const kept = pairs.reduce((sum, [name, value]) => sum + HEADER_OVERHEAD_BYTES + Buffer.byteLength(name) + Buffer.byteLength(text(value)), 0);
+  if (kept >= HEADERS_KEPT_BYTES - HEADER_OVERHEAD_BYTES) return null;
+  const found = pairs.find(([name]) => name.toLowerCase() === "x-robots-tag");
+  return found === undefined ? undefined : text(found[1]);
 }
 
 export async function startAgentBrowser(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
@@ -261,6 +275,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       textCut: content.textCut,
       links: content.links,
       linksCut: content.linksCut,
+      ...withRobotsHeader(content.page, robotsHeaderIn(document?.responseHeaders)),
       requests: await asked(requests),
     };
   }

@@ -14,6 +14,12 @@ One compiler, Jev first.
   another origin for as it loads is in the result. An
   input field the tool does not have is an input error. Chromium is driven by agent-browser 0.45.1 (Apache-2.0), Camoufox
   by Playwright; the server is built on `@modelcontextprotocol/sdk` 1.32.3 (MIT).
+- **What a page says about itself.** `read` and `follow` of `navvi mcp` also
+  return `page`: the language, the canonical addresses, the robots rule from the
+  tag and from the `X-Robots-Tag` header, the alternate-language addresses, the
+  headings of levels 1 to 3 and the word count of the visible text. A field the
+  page does not state is absent, a duplicate tag is shown twice, and a header
+  the browser did not report is `unknown`. Nothing more is requested.
 - **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
   is no default provider and no fallback. `local-process`, the browser the
   server starts itself, is the one built in, and behaves as before.
