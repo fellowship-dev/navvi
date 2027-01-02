@@ -1213,7 +1213,7 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
 
   it("keeps the text of a page whose addresses are too long to pass on", async () => {
     const page = await read(`${site.origin}/long-addresses`);
-    expect(page).toMatchObject({ outcome: "partial", title: "Long addresses", reason: "the links and page were left out, because the page's title and addresses are too long together", links: [] });
+    expect(page).toMatchObject({ outcome: "partial", title: "Long addresses", reason: "the links and page were left out, because with them the answer would be too long to pass on", links: [] });
     expect(page.text).toContain("The text is short.");
     expect(page.page).toBeUndefined();
   }, 60_000);

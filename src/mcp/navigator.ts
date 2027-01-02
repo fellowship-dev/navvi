@@ -235,7 +235,7 @@ export class Navigator {
     if (refused.length > 0) reasons.push(`the page asked for ${refused.length === 1 ? "an origin" : "origins"} outside the grant, which ${refused.length === 1 ? "was" : "were"} refused`);
     if (unreached.length > 0) reasons.push(`the page asked for ${unreached.join(", ")}, which is granted but resolves to a private address or did not resolve within ten seconds, and was refused`);
     if (textCut) reasons.push(`the text was cut at ${text.length} characters`);
-    if (linksCut) reasons.push(links.length === 0 ? "the links and page were left out, because the page's title and addresses are too long together" : `the links were cut at ${LIMITS.links}`);
+    if (linksCut) reasons.push(links.length === 0 ? "the links and page were left out, because with them the answer would be too long to pass on" : `the links were cut at ${LIMITS.links}`);
     if (labelsCut > 0) reasons.push(`${labelsCut === 1 ? "a link's text was" : `the text of ${labelsCut} links was`} cut at ${LIMITS.linkTextChars} characters`);
     if (capture.status === null) reasons.push("the browser did not report the page's status");
 
