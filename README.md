@@ -250,7 +250,7 @@ nothing is read:
 | `operation` | Input | Result |
 |---|---|---|
 | `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
-| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. When a link or an address is refused because it is outside the grant, the page before it is still the page last read, and its refs still work. |
+| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. When a link or an address is refused because it is outside the grant, the page before it is still the page last read, and its refs still work. When a page redirects out of the grant they do not: read again. |
 | `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. With no session open there is nothing to end and no receipt. The next `read` starts a new one. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
