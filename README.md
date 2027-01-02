@@ -394,10 +394,21 @@ tab may still show the page that sent it, and the result is about that page.
 
 | `outcome` | Meaning |
 |---|---|
-| `complete` | The page loaded with a status below 400, has visible text, neither its text nor its links were cut, and no request the page or its frames made while it was read was refused. `close` also answers `complete`. |
-| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve within ten seconds, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
+| `complete` | The page loaded with a status below 400, has visible text, neither its text nor its links were cut, and no request the page or its frames made while it was read was refused, failed or was still without an answer. `close` also answers `complete`. |
+| `partial` | The page loaded, but the capture is not all of it: no visible text, a part of the page came from an origin outside the grant or from a granted name that resolves to a private address or does not resolve within ten seconds, a part from a granted origin did not come, or the text (20,000 characters), the links (200) or a link's text (200 characters) were cut, or the browser did not report the page's status. `reason` says which. `refused` lists the origins outside the grant; a granted name that was refused, or did not resolve, is named in `reason`. |
 | `denied` | The address, the link or a redirect is outside the grant, or the page sent the tab there itself with a refresh, a script or a form. `reason` names the origin. Nothing was sent there. `granted` lists what is allowed. A `ref` that is not a link of the page last read is `denied` too. |
 | `blocked` | The page did not load, answered with an error status, or the browser could not start. `reason` says which. When the browser failed, the server ends the session and the result carries its `receipt`. |
+
+A part from a granted origin did not come when its request failed, when it was
+answered with a status of 500 or more, or when it had no answer at the moment
+the text was taken. `reason` names the origin and which of these it was; 502
+can also be the proxy's own, for a site it could not reach. It makes no
+difference what the part was: a script that writes the text and a beacon that
+counts visits are both parts the page asked for. So a page whose data takes
+longer than that quiet half second is `partial`, and so is one that always keeps
+a request waiting for news. An answer below 500, "not found" included, is an
+answer, and so is a stream that stays open. Not seen: a WebSocket that fails,
+what a worker asks for, and an answer that had begun and was still coming.
 
 **The browser.** Camoufox by default, Chromium with `--browser chromium` or
 `NAVVI_BROWSER=chromium`, downloaded with the same commands as in

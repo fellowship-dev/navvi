@@ -24,6 +24,28 @@ export interface PageFacts {
   cut?: string[];
 }
 
+/** A request of the page that brought nothing, or nothing in time: its address, and what became of it in navvi's own words. */
+export interface MissingPart {
+  url: string;
+  why: string;
+}
+
+/** What a browser calls a request that was given up: by the page, by a page that left, or because nobody wants the rest of it, as with a video. */
+const GIVEN_UP = /^(?:net::ERR_ABORTED|NS_BINDING_ABORTED)/;
+/** What Camoufox calls a request that got its answer and could not use it: an empty picture, a page in place of one. Without an answer it is a failure. */
+const NOT_USED = /^NS_ERROR_DOM_NETWORK_ERR/;
+
+/**
+ * Why a request brought nothing, from the status and the error its browser reported; undefined when it was answered.
+ * The gateway answers 502 for a site it cannot reach, and a browser cannot tell that from a 502 of the site, so every
+ * 5xx is a part that did not come. A status below 500 is the site's answer, also when it is "not found".
+ */
+export function whyMissing(status: number | undefined, error: string | undefined): string | undefined {
+  if (status !== undefined && status >= 500) return `failed with status ${status}`;
+  if (error === undefined || GIVEN_UP.test(error)) return status === undefined ? "had not answered" : undefined;
+  return status !== undefined && NOT_USED.test(error) ? undefined : "failed";
+}
+
 /** What a driver saw of one page. Everything in it comes from the page and is untrusted. */
 export interface PageCapture {
   /** The address of the document the browser ended on, after any redirect. */
@@ -45,6 +67,8 @@ export interface PageCapture {
   page?: PageFacts;
   /** Every address the page and its frames asked for from the start of the read until its text was taken, the document included. */
   requests: string[];
+  /** The requests of the page and its frames that brought nothing by the time its text was taken. Left out by a driver that cannot say. */
+  missing?: MissingPart[];
 }
 
 /**

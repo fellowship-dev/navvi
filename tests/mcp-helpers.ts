@@ -76,7 +76,35 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
     const send = (status: number, body: string, headers: Record<string, string> = {}): void => {
       res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers }).end(body);
     };
+    const asked = new URL(req.url ?? "/", "http://any.invalid");
+    // Pages whose own document is whole and that ask for one thing more: `to`, as a script, or as data a script writes into the page.
+    if (asked.pathname === "/part") {
+      const to = JSON.stringify(asked.searchParams.get("to"));
+      const ask = asked.searchParams.get("as") === "script" ? `<script src=${to}></script>` : `<script>fetch(${to}).then((res) => res.text()).then((words) => document.body.append(words)).catch(() => {});</script>`;
+      return send(200, html("One more part", `<h1>One more part</h1><p>The ferry leaves at seven.</p>${ask}`));
+    }
     switch (req.url) {
+      case "/part/late":
+        // Past the quiet half second after which the page's text is taken.
+        setTimeout(() => void (res.destroyed || send(200, " And at nine.", { "content-type": "text/plain" })), 3_000).unref();
+        return;
+      case "/part/reset":
+        req.socket.resetAndDestroy();
+        return;
+      case "/part/unavailable":
+        return send(503, "", { "content-type": "text/javascript" });
+      case "/part/words":
+        return send(200, " And at eight.", { "content-type": "text/plain" });
+      case "/part/nothing":
+        res.writeHead(204).end();
+        return;
+      case "/part/events":
+        // A stream that stays open: it has answered, and has no end to wait for.
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" }).write("data: one\n\n");
+        return;
+      case "/healthy":
+        return send(200, html("Healthy", `<h1>Healthy</h1><p>Every part of this page was answered.</p><img src="/no-such-picture" alt=""><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="">
+          <script>fetch("/part/words"); fetch("/part/nothing"); new EventSource("/part/events"); fetch(URL.createObjectURL(new Blob(["x"])));</script>`));
       case "/":
         return send(200, html("Harbour Notes", `<h1>Harbour Notes</h1><p>The ferry leaves at seven.</p><p style="display:none">words nobody can see</p>
           <nav><a href="/tides">Tide table</a> <a href="${out}/elsewhere">Elsewhere</a> <a href="/leaves">Leaves</a> <a href="mailto:keeper@example.com">Write</a></nav>`));

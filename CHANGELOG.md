@@ -14,6 +14,11 @@ One compiler, Jev first.
   another origin for as it loads is in the result. An
   input field the tool does not have is an input error. Chromium is driven by agent-browser 0.45.1 (Apache-2.0), Camoufox
   by Playwright; the server is built on `@modelcontextprotocol/sdk` 1.32.3 (MIT).
+- **A part that did not come makes a page `partial`.** When a script, a style, a
+  picture, a frame or a `fetch` from a granted origin fails, is answered with a
+  5xx, or has no answer when the page's text is taken, `navvi mcp` no longer says
+  `complete`: `reason` names the origin and what happened. The README lists what
+  it does not see.
 - **`navvi mcp` on https pages.** Chromium on Linux now trusts the authorities in
   your `~/.pki/nssdb`, from a copy without its private keys or modules; before, a page your own
   Chromium opens was `blocked` there.

@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromiumExecutablePath } from "../browser/launch.js";
 import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
-import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
+import { DriverError, whyMissing, type BrowserFate, type DriverOptions, type MissingPart, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
 import { parsePageContent, READ_PAGE, withoutFragment, withRobotsHeader } from "./page.js";
@@ -170,6 +170,14 @@ export function robotsHeaderIn(headers: unknown): string | undefined | null {
   return (found === undefined ? "" : text(found[1])) || (clipped ? null : undefined);
 }
 
+/** The requests agent-browser recorded that brought nothing. It names the error of one that failed, and gives no status to one that was not answered. */
+export function missingIn(requests: Array<Record<string, unknown>>): MissingPart[] {
+  return requests.flatMap((request) => {
+    const why = whyMissing(typeof request.status === "number" ? request.status : undefined, text(request.error) || undefined);
+    return why === undefined ? [] : [{ url: text(request.url), why }];
+  });
+}
+
 export async function startAgentBrowser(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
   const executable = chromiumExecutablePath();
   if (!executable || !existsSync(executable)) throw new DriverError(browserNotDownloadedMessage("chromium", pins), "never started");
@@ -292,6 +300,8 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     }
     // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
     await options.quiet();
+    // Asked before the text is taken: an answer that comes after this may not be in the text.
+    const before = await recorded();
     // One evaluation gives the address, the title, the text and the links, so they are of one document.
     const content = parsePageContent(record((await one(["eval", READ_PAGE])).data).result);
     // Asked for after the text was taken, so the list covers the whole read.
@@ -332,6 +342,8 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       linksCut: content.linksCut,
       ...withRobotsHeader(content.page, robotsHeaderIn(document?.responseHeaders)),
       requests: await asked(requests),
+      // The document that was read is not a part of itself; when its answer is not known, the status says so.
+      missing: missingIn([...before, ...requests].filter((request) => request.resourceType !== "Document" || !isRead(request))),
     };
   }
 

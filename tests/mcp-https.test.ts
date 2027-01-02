@@ -212,6 +212,14 @@ describe.each(browsers)(`navvi mcp and https (%s, ${process.platform})`, (browse
     }
   }, 120_000);
 
+  it("calls a page partial when a granted part over https failed, which the gateway cannot see", async () => {
+    // The browser does not accept the certificate, and ends the tunnel itself.
+    for (const way of ["picture", "fetch"]) {
+      expect(await navvi.read(to(home.http, way, stranger.https)), way).toMatchObject({ outcome: "partial", status: 200, reason: `the page asked for parts that did not come: ${stranger.https} failed` });
+    }
+    expect(stranger.counts.httpsRequests).toBe(0);
+  });
+
   // --------------------------------------------------------------- the grant
 
   it("sends nothing to an https origin that was not granted, from an http page", async () => {
