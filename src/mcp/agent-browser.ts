@@ -114,7 +114,10 @@ function text(value: unknown): string {
  */
 const HEADERS_KEPT_BYTES = 16 * 1024;
 const HEADER_OVERHEAD_BYTES = 48;
-/** It clips a header's name at this many bytes. Two names clipped to the same one become one header, and the budget then looks unspent. */
+/**
+ * It clips a header's name at this many bytes, or at the room that is left, and then the value is empty. A clipped
+ * name can take the place of a header that has that name, and the budget then looks unspent.
+ */
 const HEADER_NAME_BYTES = 256;
 
 /** The robots header among the headers agent-browser recorded: undefined when there was none, null when they are not there or not all there. */
@@ -123,8 +126,10 @@ export function robotsHeaderIn(headers: unknown): string | undefined | null {
   const pairs = Object.entries(headers);
   const kept = pairs.reduce((sum, [name, value]) => sum + HEADER_OVERHEAD_BYTES + Buffer.byteLength(name) + Buffer.byteLength(text(value)), 0);
   if (kept >= HEADERS_KEPT_BYTES - HEADER_OVERHEAD_BYTES || pairs.some(([name]) => Buffer.byteLength(name) >= HEADER_NAME_BYTES)) return null;
+  // An empty value may be such a clipped name or a header sent empty. Nothing tells which, so a missing robots header is then not known.
+  const clipped = pairs.some(([, value]) => text(value) === "");
   const found = pairs.find(([name]) => name.toLowerCase() === "x-robots-tag");
-  return found === undefined ? undefined : text(found[1]);
+  return (found === undefined ? "" : text(found[1])) || (clipped ? null : undefined);
 }
 
 export async function startAgentBrowser(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {

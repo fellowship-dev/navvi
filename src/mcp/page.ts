@@ -137,8 +137,9 @@ const PAGE_RESERVED_CHARS = 1_500;
  * that response had none, and null when the browser did not say: then the
  * result says "unknown", because an absent field means there was none.
  *
- * The fields are filled in a fixed order, the shortest and most asked for
- * first, each up to the first value that does not fit. The word count stays.
+ * The fields are filled in a fixed order, each up to the first value that does
+ * not fit. The header is first: at its limit it fits, so its value or its
+ * "unknown" is never left out. The word count stays.
  */
 export function withRobotsHeader(page: PageFacts | undefined, header: string | undefined | null): { page?: PageFacts } {
   if (page === undefined) return {};
@@ -157,32 +158,30 @@ export function withRobotsHeader(page: PageFacts | undefined, header: string | u
     cut.push(`${what}${over > 0 ? ` after the first ${over}` : ""}: left out, because page is held to ${LIMITS.pageChars} characters`);
     return over > 0 ? values.slice(0, over) : undefined;
   };
+  const robotsHeader = fit(value === "" ? undefined : [value.slice(0, LIMITS.tagChars)], "the robots header")?.[0];
   const language = fit(page.language === undefined ? undefined : [page.language], "the language")?.[0];
   const canonical = fit(page.canonical, "the canonical addresses");
   const robotsTag = fit(page.robotsTag, "the robots tags");
-  const robotsHeader = fit(value === "" ? undefined : [value.slice(0, LIMITS.tagChars)], "the robots header")?.[0];
   const headings = fit(page.headings, "the headings");
   const alternates = fit(page.alternates, "the alternates");
   return { page: { language, canonical, robotsTag, robotsHeader, headings, alternates, words: page.words, cut: cut.length > 0 ? cut : undefined } };
 }
 
-/** An answer longer than this is not parsed. It is several times what a page at every limit gives; only a page that answers in the script's place, or one with addresses of many thousand characters, goes over. */
+/** An answer longer than this is not parsed. It is many times what ordinary text at every limit gives; only a page that answers in the script's place, or one with addresses of many thousand characters, goes over. */
 const ANSWER_CHARS = 5_000_000;
 
 /**
  * Reads the script's answer. The script runs where the page's own code runs,
  * so the answer is checked like anything else a page says: an answer that is
- * not an object, or is far too long, is an empty page, a field of the wrong
+ * not the JSON string of an object, or is far too long, is an empty page, a field of the wrong
  * type is left empty, and nothing in it is an error.
  */
 export function parsePageContent(answer: unknown): PageContent {
-  let value: unknown = answer;
-  if (typeof value === "string") {
-    try {
-      value = value.length > ANSWER_CHARS ? undefined : JSON.parse(value);
-    } catch {
-      value = undefined;
-    }
+  let value: unknown;
+  try {
+    value = typeof answer === "string" && answer.length <= ANSWER_CHARS ? JSON.parse(answer) : undefined;
+  } catch {
+    value = undefined;
   }
   const content: PageContent = { url: "", title: "", text: "", textCut: false, links: [], linksCut: false };
   if (typeof value !== "object" || value === null) return content;
