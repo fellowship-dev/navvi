@@ -241,10 +241,15 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     });
   });
 
-  // Node closes a connection that has been idle for a few seconds, from a timer. When this process stood still, that one
-  // too can run before the sockets are read, and a request waiting on the connection would be lost. The browser is the
-  // only client: it closes the connections it no longer wants, and `close` ends the rest.
+  // Node closes connections from timers of its own: one that has been idle for a few seconds, and one whose headers or
+  // whole request have not come in time, for which it looks every 30 seconds. A connection opened in advance, with no
+  // request yet, is among the latter. When this process stood still, those too can run before the sockets are read, and a
+  // request waiting on the connection would be lost, so they are off. The gateway listens on loopback only and its client
+  // is the browser: it closes the connections it no longer wants, and `close` ends the rest. One that never finishes its
+  // request counts once, when it is accepted, and does not hold `quiet`.
   server.keepAliveTimeout = 0;
+  server.headersTimeout = 0;
+  server.requestTimeout = 0;
 
   server.on("connect", (req: http.IncomingMessage, client: Duplex, head: Buffer) => {
     const refuse = (status: number, text: string) => {
