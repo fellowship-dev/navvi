@@ -26,6 +26,23 @@ navvi "Extract the book title, price and availability" <url>
 
 ### Highlights
 
+- **A fresh install works again.** 3.0.0 stops at its first crawl on a new
+  machine: npm installs two versions of one of its libraries. 3.1.0 installs
+  one, and every change is now checked by installing the package on Linux and
+  macOS and following the first run above.
+- **New: `navvi mcp`.** An MCP server your agent can read web pages with. It has
+  one tool, `navigate`, and starts only with the sites you name:
+
+  ```bash
+  navvi mcp --provider local-process --allow-origin https://example.com
+  ```
+
+  The browser's only way out is a proxy inside the server, which answers every
+  web request to another site itself and never sends it. Each result says
+  whether the page was read `complete`, `partial`, `denied` or `blocked`. It
+  reads pages and follows links; it does not click, fill in forms or log in.
+  What the proxy does and does not cover is in the
+  [README](https://github.com/fellowship-dev/navvi#mcp-server).
 - **One compile core.** `navvi "<prompt>" <url>` and `navvi make` compile through
   the same code: what the page declares (JSON-LD, meta) first, then the JSON the
   page fetches for itself, then DOM candidates a model only picks among.
