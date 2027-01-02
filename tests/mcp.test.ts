@@ -1051,6 +1051,50 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
+  /** What a server logs when the worker of `/shared-worker` has asked it in each of its four ways. */
+  const SHARED_WORKER_ASKS = ["GET /shared-part.js", "GET /shared-fetch", "UPGRADE /shared-socket", "GET /shared-events"];
+
+  it("holds a shared worker to the grant too, in each way a worker can ask", async () => {
+    const page = await read(`${site.origin}/shared-worker`);
+    expect(page).toMatchObject({ source: `${site.origin}/shared-worker`, title: "Shared worker" });
+    // The worker ran to its end, and each way reached its own origin after the other origin was asked the same way.
+    expect(site.seen).toEqual(expect.arrayContaining([...SHARED_WORKER_ASKS, "GET /shared-worker-ran"]));
+    await settle(500);
+    expect(outsider.seen).toEqual([]);
+    expect(outsider.connections()).toBe(0);
+  }, 60_000);
+
+  // The control for the test above: what stops the worker is the grant, not the page or the browser.
+  it("lets the same shared worker reach the other server when that one is granted", async () => {
+    const other = await listen((_req, res) => res.end("other"));
+    const home = await listen(madeUpPages(() => other, []));
+    const own = attached ? await startRemoteChromium() : undefined;
+    let second: Client | undefined;
+    try {
+      if (own !== undefined) {
+        second = (await connectTestRemote({ endpoint: own.endpoint, origins: [home.origin, other.origin], provider })).client;
+      } else {
+        second = new Client({ name: "navvi-test-control", version: "0" });
+        await second.connect(new StdioClientTransport({
+          command: process.execPath,
+          args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--provider", provider, "--allow-origin", home.origin, "--allow-origin", other.origin, "--allow-private-host", "127.0.0.1"],
+          cwd: REPO,
+          env: process.env as Record<string, string>,
+          stderr: "ignore",
+        }));
+      }
+      await second.callTool({ name: "navigate", arguments: { operation: "read", url: `${home.origin}/shared-worker` } });
+      await vi.waitFor(() => expect(home.seen).toContain("GET /shared-worker-ran"), { timeout: 10_000 });
+      expect(other.seen).toEqual(expect.arrayContaining(SHARED_WORKER_ASKS));
+      expect(other.connections()).toBeGreaterThan(0);
+    } finally {
+      await second?.close();
+      await own?.stop();
+      await home.close();
+      await other.close();
+    }
+  }, 90_000);
+
   it("reports a refused WebSocket, when it is the only thing the page asked another origin for", async () => {
     const page = await read(`${site.origin}/sub-ws`);
     expect(page).toMatchObject({ outcome: "partial", title: "Socket", reason: expect.stringContaining("outside the grant") });
