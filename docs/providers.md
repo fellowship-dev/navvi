@@ -1,18 +1,29 @@
 # Providers
 
-A provider is something that launches a browser and returns a DevTools
-endpoint. `navvi mcp` reads pages through the browser of one provider, the one
-you name. This page is the contract every provider meets. The same contract in
-types is [`src/mcp/provider.ts`](../src/mcp/provider.ts).
+A provider is where the browser runs. `navvi mcp` reads pages through the
+browser of one provider, the one you name. This page is the contract every
+provider meets. The same contract in types is
+[`src/mcp/provider.ts`](../src/mcp/provider.ts).
 
-There is one built-in provider, `local-process`: a browser the server starts on
-this machine and ends itself. Providers for hosted browsers are not written
-yet; this contract is what they will be written against.
+A provider is one of two kinds, and the session, the expiry and the close
+receipt are the same for both:
+
+- **It gives a browser.** The provider launches a browser and returns a
+  DevTools endpoint, or drives the browser itself, and the server on this
+  machine holds the grant with its own gateway. `local-process` is this kind: a
+  browser the server starts on this machine and ends itself.
+- **It gives a machine that runs navvi beside the browser.** The grant is held
+  there, by the same gateway on that machine's loopback, and the server on this
+  machine relays the tool to it. [`pylot`](#the-pylot-provider) is this kind.
+
+Both are built in. A provider for a hosted browser that navvi attaches to over
+the network is not written.
 
 ## Naming a provider
 
 ```bash
 navvi mcp --provider local-process --allow-origin https://example.com
+navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
 ```
 
 - **One setting, `--provider`.** It is written `name`, or `name:account` for a
@@ -20,7 +31,8 @@ navvi mcp --provider local-process --allow-origin https://example.com
   no configuration file can name a provider for you.
 - **No default provider.** Without `--provider` the server does not start.
 - **No default account.** A provider that runs on an account is refused without
-  one. `local-process` runs on this machine and is refused with one.
+  one. `local-process` runs on this machine and is refused with one. `pylot`
+  is refused without its route and its recipe, and neither has a default.
 - **No fallback.** A provider that is not known, is stopped or cannot be reached
   returns a failure. navvi never tries another provider, another network, a
   browser on this machine or another kind of browser in its place. A server has
@@ -33,9 +45,9 @@ and leaving it out is itself an answer.
 
 | Operation | What it means |
 |---|---|
-| `launch` | Ask for a browser for one session, for the account that was named. The answer is a session with an id. It is not ready yet. |
-| `ready` | The browser has answered a command: it has shown the page that only navvi's gateway serves. A machine that exists, a process that runs or a port that is open is not ready. |
-| `endpoint` | The browser's DevTools address, which navvi attaches to (below). `local-process` gives none, because it drives its browser itself and nothing else is meant to connect to it. |
+| `launch` | Ask for a browser for one session, for the account that was named. The answer is a session with an id. It is not ready yet. A provider that gives a machine is asked for the machine. |
+| `ready` | The browser has answered a command: it has shown the page that only navvi's gateway serves. A machine that exists, a process that runs or a port that is open is not ready. For a provider that gives a machine, ready is the navvi on that machine answering a tool listing; its browser is started by that navvi on the first read, under this same rule. |
+| `endpoint` | The browser's DevTools address, which navvi attaches to (below). `local-process` gives none, because it drives its browser itself and nothing else is meant to connect to it. `pylot` gives none: nothing on this machine talks to that browser. |
 | `reconnect` | Connect again, by session id, to a session that is still alive. A provider that cannot leaves the operation out. |
 | `expiry` | What ends a session without anyone asking: an idle time (no command for that long), a lease (that long after launch, whatever the browser is doing), both or neither. The provider states which apply and how long they are. |
 | `close` | End the session. A session is ended once, and a close always answers with a receipt. |
@@ -68,7 +80,13 @@ and leaving it out is itself an answer.
 - A provider ends a browser only when it owns it. A browser navvi attached to
   is never ended by navvi.
 - `session` is an id the provider makes up. It is never the endpoint, which can
-  carry a key; messages name an endpoint by scheme, host and port only.
+  carry a key; messages name an endpoint by scheme, host and port only. For
+  `pylot` it is the id of the box, so the receipt can be held against
+  `pylot devbox status <id>`.
+- A provider that keeps its own record of how a session ended writes the
+  receipt from that record. `pylot` does: `closedAt` is the time Pylot stopped
+  the box, `reason` repeats the reason Pylot recorded, and `endedBy` is
+  `provider` when that record says the box had ended before navvi asked.
 
 The `navigate` tool returns the receipt as `receipt` in the result of `close`,
 and in a read that is `blocked` because the browser failed or was no longer
@@ -87,17 +105,26 @@ reports what happened, so the answer describes the provider as it is today.
 | `reconnect` | It opens an empty tab with a made-up name over one DevTools connection, drops the connection, reconnects by session id, waits for that session to be ready and looks for the tab. | `yes`, `no` (the reconnect failed, the session did not become ready, or the tab was gone), `unsupported` (no `reconnect` operation, or no endpoint) |
 | `persistence` | It stores a cookie in one session, closes the session, and asks a second session for the cookie. | `yes`, `no` |
 
+For a provider that gives a machine, `probeHosted()` asks the same two
+questions. Such a provider has no `reconnect` operation and no endpoint, which
+is `unsupported`. Persistence is read through the tool: the navvi on each
+machine is started with the probe page's origin as its whole grant.
+
 A probe that could not look does not answer. When the page it reads the cookie
 from does not load, in either session, `probe()` fails and reports nothing: a
 failed read is not a `no`.
 
-What the probe reports for the two providers that exist, in CI on Linux and
-macOS ([`tests/provider.test.ts`](../tests/provider.test.ts)):
+What the probe reports, in CI on Linux and macOS
+([`tests/provider.test.ts`](../tests/provider.test.ts)) for the first two
+rows. The `pylot` row is from boxes: CI has no Pylot account, and runs the
+probe against a stand-in for the `pylot` command
+([`tests/pylot.test.ts`](../tests/pylot.test.ts)).
 
 | Provider | Browsers | `reconnect` | `persistence` | Idle expiry | Lease | Close leaves the browser |
 |---|---|---|---|---|---|---|
 | `local-process` | Camoufox (the default), Chromium | `unsupported` | `no` | Chromium: 5 minutes, set by navvi; the next read then starts a new browser, and no receipt is written (stated, not tested). Camoufox: none | none | `ended` |
 | `test-remote` (tests only) | Chromium | `yes` | `no` | none | none | `left running` |
+| `pylot` | Camoufox (the default), Chromium | `unsupported` | `no` (one pair of boxes, Camoufox, January 2, 2027) | none for the box; the Chromium inside it as `local-process` | the recipe's, fixed when the box starts and read from Pylot (40 minutes on the recipe that was tried) | `ended`, when Pylot's record says `terminated` |
 
 `reconnect: yes` says this much: the browser kept a tab when one DevTools
 connection to it was dropped and another was made by session id. It does not
@@ -157,6 +184,114 @@ What attaching does not cover, beyond the limits the README lists for every
 browser: tabs and contexts that are not navvi's, the browser's own background
 requests outside navvi's context, and whatever the browser's starter can see.
 A remote browser sees every page it reads.
+
+## The `pylot` provider
+
+A box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox
+tool, that runs the whole of `navvi mcp` beside its browser. The gateway, the
+browser and the grant are on the box's loopback, the arrangement
+`local-process` has on one machine, so nothing new has to hold the grant. The
+server on this machine keeps the session and relays the tool.
+
+```bash
+navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
+```
+
+**What you name.** The route and the recipe, as `pylot:<route>/<recipe>`.
+
+- The route is what `pylot devbox --provider` takes. navvi drives the
+  `cloudflare` route and refuses any other; Pylot's other route has another
+  command set.
+- The recipe is a browser recipe of your Pylot Worker that declares a preview
+  port (`pylot devbox --provider cloudflare recipes` lists both). navvi asks
+  Pylot for its recipes first and starts no box for a recipe that is missing,
+  has no browser or has no preview port.
+- Neither has a default, and there is no flag or environment variable beside
+  `--provider`. Which Worker and which operator that is belongs to the `pylot`
+  command installed on this machine; navvi runs that command and never reads
+  its configuration. `--headed` is refused: the browser is on another machine.
+
+**What it needs.** The `pylot` command on `PATH`, set up for the Cloudflare
+route. A built navvi: the provider copies its own package files, the ones
+`npm pack` carries, into the box. In the box: Node 22 or newer, the npm
+registry and the browser's download.
+
+**What it does.**
+
+| Step | What happens |
+|---|---|
+| `launch` | On the first `read`: `recipes`, then `up <recipe>` with a label. The box's id is the session's id, and its lease is read from `status`. A start that fails returns a failure naming what Pylot said; a box the failed start left behind is stopped. No other route, recipe or provider is tried, and no browser is started on this machine. |
+| `ready` | The package is copied in with `push` and installed with `npm install --omit=dev`, the browser is downloaded with the command this release pins, and `navvi mcp --provider local-process` is started in the box with the same `--browser`, `--allow-origin` and `--allow-private-host`. The session is ready when that navvi has answered a tool listing with `navigate` and nothing else. Pylot calling the box ready is not that. |
+| `read`, `follow` | Passed to the navvi in the box, and its answer is returned unchanged: the four outcomes, `refused`, the links and their refs are decided there. |
+| `expiry` | A lease and no idle end. The lease is fixed when the box starts; it is checked before every call, and a call is never sent to a box whose lease is over. |
+| `close` | `status`, `down`, `status`. The receipt is written from Pylot's record: `browser` is `ended` only when the record says `terminated`, `closedAt` is its `stoppedAt`, and `reason` repeats its `endReason`. When Pylot does not confirm the stop, `browser` is `unknown` and the reason gives the time the lease ends. |
+
+**A box that ends by itself.** When the lease runs out, the container exits or
+the way into the box is lost, the read is `blocked` and carries the receipt,
+and the next read starts a new box. The receipt says `endedBy: provider` with
+Pylot's reason (`lease_expired`, `container_exited`) when Pylot's record shows
+the box had ended already. When the box was still running and only could not
+be reached, navvi stops it, and the receipt says `endedBy: navvi`.
+
+A read that is `blocked` because the browser in the box failed carries the
+receipt of that browser's session, with `provider: local-process`: the navvi
+in the box ended its browser and starts another on the next read. The box is
+still running. A receipt with `provider: pylot` is the end of the box.
+
+**The way in.** Pylot carries no stdin into a box, and `exec` ends after 60
+seconds. It does carry HTTP, with `pylot devbox forward`, to the one port a
+recipe declares, and refuses a request without the operator's token.
+`src/mcp/pylot-guest.ts` runs in the box and puts the stdio of `navvi mcp`
+behind that port: one JSON-RPC message in a `POST`, its answer in the
+response. Every request carries a secret the provider makes for the session
+and copies into the box in a file, never in a command line; without it the
+answer is 404. The `forward` command listens on this machine's loopback for as
+long as the session lasts.
+
+**What reaches the box.** navvi's package, the grant, the browser's name and
+the session's secret. No credential of this machine: the operator's token
+stays with the `pylot` command, which does not pass it on to the box.
+
+**What was observed**, on January 2, 2027, from one machine with the `pylot`
+command, on made-up pages served inside the box by two servers, one granted
+and one not:
+
+- The box's navvi answered a tool listing 252 seconds after the box was
+  asked for, with Camoufox, and 253 seconds for a second box. Pylot called
+  each box ready after 91 and 89 seconds; the rest is the install and the
+  browser's download.
+- A granted page was read and its link followed, which was `complete`. The
+  address of the server that was not granted was `denied`, and a page that
+  asks that server for a picture was `partial` and named it. That server
+  logged no request. The first read of the run was `partial` for a reason of
+  the run's own: it had also granted the probe page's made-up host, which
+  does not resolve, and the read said so.
+- A read took 0.8 to 1.8 seconds, the first one 5.9, a refusal 0.2, and
+  `close` 6.0.
+- `close` returned a receipt whose `closedAt` is the `stoppedAt` of Pylot's
+  record, and Pylot's record said `terminated`, `operator_stop`.
+- A cookie stored in the first box was not there in the second:
+  `persistence: no`.
+
+These steps drove the provider and the relay of the packed package directly;
+the `navvi mcp` command in front of them was run only in the tests.
+
+**What it does not hold.** Everything in the box that is not a request of
+navvi's browser. The box has open outbound access and the browser runs there
+without its own sandbox, so a page that escaped the browser, or any other
+program in the box, is not held to the grant. Also:
+
+- Every page in these runs was plain HTTP, as in the other tests.
+- A server that stops without warning (the process is killed) cannot stop its
+  box. The box runs until its lease ends, which is at most the recipe's lease.
+- Each read goes through Pylot's Worker and takes a few tenths of a second
+  longer than in the box. A read may take up to three minutes before the
+  session is given up.
+- One session is one box, and a box is started for the first read even when
+  that read would be `denied`.
+- Not tried: a lease that runs out during a live read (the tests end it on a
+  stand-in), the Chromium of a live box through this provider, a Worker whose
+  boxes are all in use, and Windows.
 
 ## Where each rule comes from
 

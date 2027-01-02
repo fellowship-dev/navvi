@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { connectDevTools } from "./attach.js";
-import type { PageCapture } from "./driver.js";
 import { PROBE_TEXT, PROBE_URL } from "./gateway.js";
-import { ProviderError, type CloseCause, type LaunchRequest, type Provider, type ProviderSession } from "./provider.js";
+import { ProviderError, type CloseCause, type HostRequest, type HostedProvider, type LaunchRequest, type Provider, type ProviderSession } from "./provider.js";
 
 /**
  * What a provider can do beyond reading a page, found out by trying it on live
@@ -28,29 +27,65 @@ export interface Capabilities {
 
 const PROBE: CloseCause = { by: "navvi", reason: "the capability probe was done" };
 
-/** The cookie the gateway's probe page says the browser sent. Throws when the capture is not that page: a read that failed says nothing about the browser. */
-function cookieSeen(provider: Provider, capture: PageCapture): string {
-  const at = capture.text.indexOf(PROBE_TEXT);
-  if (capture.failure !== undefined || at < 0) throw new ProviderError(`${provider.name}: the probe's page was not read (${capture.failure ?? "its text was not in the answer"}), so persistence cannot be told`);
-  return capture.text.slice(at + PROBE_TEXT.length).trim().split(/\s/)[0] ?? "";
+/** What one session of a probe gives: a way to read an address, and its close. */
+interface ProbeSession {
+  read(url: string): Promise<{ text: string; failure?: string | undefined }>;
+  close(): Promise<unknown>;
 }
 
-async function persistence(provider: Provider, request: LaunchRequest): Promise<Capabilities["persistence"]> {
+/** The cookie the gateway's probe page says the browser sent. Throws when the answer is not that page: a read that failed says nothing about the browser. */
+function cookieSeen(name: string, page: { text: string; failure?: string | undefined }): string {
+  const at = page.text.indexOf(PROBE_TEXT);
+  if (page.failure !== undefined || at < 0) throw new ProviderError(`${name}: the probe's page was not read (${page.failure ?? "its text was not in the answer"}), so persistence cannot be told`);
+  return page.text.slice(at + PROBE_TEXT.length).trim().split(/\s/)[0] ?? "";
+}
+
+/** Stores a cookie in one session, closes it, and asks a second session for the cookie. `open` asks the provider for a session and waits until it is ready. */
+async function persistence(name: string, open: () => Promise<ProbeSession>): Promise<Capabilities["persistence"]> {
   const marker = randomUUID();
-  const first = await provider.launch(request);
+  const first = await open();
   try {
-    const driver = await first.ready();
-    cookieSeen(provider, await driver.read(`${PROBE_URL}?set=${marker}`));
+    cookieSeen(name, await first.read(`${PROBE_URL}?set=${marker}`));
     // A browser that does not keep a cookie inside one session would make every provider look the same.
-    if (cookieSeen(provider, await driver.read(PROBE_URL)) !== marker) throw new ProviderError(`${provider.name}: the probe's cookie was not kept inside one session, so persistence cannot be told`);
+    if (cookieSeen(name, await first.read(PROBE_URL)) !== marker) throw new ProviderError(`${name}: the probe's cookie was not kept inside one session, so persistence cannot be told`);
   } finally {
-    await first.close(PROBE);
+    await first.close();
   }
-  const second = await provider.launch(request);
+  const second = await open();
   try {
-    return cookieSeen(provider, await (await second.ready()).read(PROBE_URL)) === marker ? "yes" : "no";
+    return cookieSeen(name, await second.read(PROBE_URL)) === marker ? "yes" : "no";
   } finally {
-    await second.close(PROBE);
+    await second.close();
+  }
+}
+
+/** A session of a provider that gives a browser, read through its driver. A session that does not become ready is closed before the failure is passed on. */
+async function driven(provider: Provider, request: LaunchRequest): Promise<ProbeSession> {
+  const session = await provider.launch(request);
+  try {
+    const driver = await session.ready();
+    return { read: (url) => driver.read(url), close: () => session.close(PROBE) };
+  } catch (error) {
+    await session.close(PROBE);
+    throw error;
+  }
+}
+
+/** A session of a provider that hosts navvi, read through its tool: the only thing such a session gives. */
+async function hosted(provider: HostedProvider, request: HostRequest): Promise<ProbeSession> {
+  const session = await provider.host(request);
+  try {
+    const navvi = await session.ready();
+    return {
+      read: async (url) => {
+        const result = await navvi.navigate({ operation: "read", url });
+        return { text: result.text ?? "", failure: result.text === undefined ? (result.reason ?? result.outcome) : undefined };
+      },
+      close: () => session.close(PROBE),
+    };
+  } catch (error) {
+    await session.close(PROBE);
+    throw error;
   }
 }
 
@@ -110,5 +145,17 @@ async function reconnect(provider: Provider, request: LaunchRequest): Promise<Ca
 
 /** Launches sessions with `provider` and reports what it could do. Every session the probe opens is closed. */
 export async function probe(provider: Provider, request: LaunchRequest): Promise<Capabilities> {
-  return { reconnect: await reconnect(provider, request), persistence: await persistence(provider, request) };
+  return { reconnect: await reconnect(provider, request), persistence: await persistence(provider.name, () => driven(provider, request)) };
+}
+
+/**
+ * The same questions for a provider that hosts navvi beside the browser. It
+ * has no `reconnect` operation and gives no DevTools endpoint, which is
+ * `unsupported`. Persistence is asked through the tool: the navvi on each
+ * machine is started with the probe page's origin as its grant, and its
+ * gateway serves that page. Every machine the probe starts is closed.
+ */
+export async function probeHosted(provider: HostedProvider, named: Pick<HostRequest, "browser" | "account"> & { log?: HostRequest["log"] }): Promise<Capabilities> {
+  const request: HostRequest = { browser: named.browser, account: named.account, log: named.log ?? (() => undefined), allowOrigins: [new URL(PROBE_URL).origin], allowPrivateHosts: [] };
+  return { reconnect: "unsupported", persistence: await persistence(provider.name, () => hosted(provider, request)) };
 }

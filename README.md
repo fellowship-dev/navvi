@@ -241,11 +241,29 @@ Chromium a second fixed script notes the origin of each WebSocket a page or a
 frame opens, because agent-browser does not list those among a page's requests.
 
 **The provider.** `--provider` says where the browser runs, and it is
-required: there is no default provider and no fallback to another one.
-`local-process` is the one built in, a browser the server starts on this
-machine and ends itself. [docs/providers.md](docs/providers.md) is the contract
-every provider meets, and says how navvi attaches to a browser it did not
-start and when it refuses to.
+required: there is no default provider and no fallback to another one. Two are
+built in:
+
+| `--provider` | Where the browser runs | What holds the grant |
+|---|---|---|
+| `local-process` | On this machine: a browser the server starts and ends itself. | The proxy inside this server. |
+| `pylot:cloudflare/<recipe>` | In a box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox tool, started for the session and stopped at `close`. | The same proxy, inside a `navvi mcp` that runs in the box beside the browser. This server relays the tool to it. |
+
+```bash
+navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
+```
+
+`pylot` needs the `pylot` command on this machine and a browser recipe of your
+Pylot Worker that declares a preview port; the route and the recipe are always
+written out. The tool, the grant and the outcomes below are the same. What
+differs: the first `read` waits for the box (minutes, not seconds), the session
+ends when the box's lease does, a `close` receipt is written from Pylot's own
+record of the stop, and the grant holds the browser in the box, not the box:
+anything else in it has open outbound access.
+[docs/providers.md](docs/providers.md) is the contract every provider meets,
+with [what `pylot` does at each step and what it does not hold](docs/providers.md#the-pylot-provider),
+and says how navvi attaches to a browser it did not start and when it refuses
+to.
 
 **The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
 `https://example.com` does not cover `http://example.com`,

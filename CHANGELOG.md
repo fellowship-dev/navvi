@@ -23,6 +23,16 @@ One compiler, Jev first.
   The server can read through a Chromium it did not launch, given its DevTools
   endpoint, under the same grant; it refuses to attach where the grant cannot be
   shown to hold. No provider for a hosted browser is included.
+- **The `pylot` provider.** `navvi mcp --provider pylot:cloudflare/<recipe>`
+  starts a box of Pylot, our devbox tool, copies navvi into it and runs
+  `navvi mcp` there beside the browser, so the grant is held in the box as it
+  is on one machine; the server on this machine relays the tool. The route and
+  the recipe are always written, a failed start returns a failure and nothing
+  else is tried. Ready is the navvi in the box answering a tool listing, the
+  session ends with the box's lease, and `close` stops the box and returns a
+  receipt written from Pylot's own record of the stop. It needs the `pylot`
+  command; no new dependency. What it does not hold is in
+  [docs/providers.md](docs/providers.md#the-pylot-provider).
 - **One compile core.** `navvi "<prompt>" <url>` and `navvi make` now compile a
   page template through the same code (`src/compile/template.ts`): declared data
   first (JSON-LD, meta), then the page's own JSON payloads, then DOM candidates

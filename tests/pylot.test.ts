@@ -430,6 +430,15 @@ describe("close", () => {
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
     expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: "the box had ended before this close: Pylot recorded lease_expired at 2027-01-02T07:40:03.000Z (the caller asked to close)", closedAt: "2027-01-02T07:40:03.000Z", browser: "ended" });
   });
+
+  it("does not say the box ended while Pylot is still stopping it", async () => {
+    const session = await provider(stub, { waits: { settleMs: 1_200 } }).host(request());
+    // The lease is over and Pylot has not recorded the stop within the wait.
+    stub.rewrite(session.id, { state: "terminating" });
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    expect(receipt).toMatchObject({ endedBy: "provider", reason: "the box had ended before this close: Pylot says the box is terminating and has recorded no stop yet (the caller asked to close)", browser: "unknown" });
+    expect(commands(stub)).not.toContain("down");
+  });
 });
 
 // ------------------------------------------------------ capabilities
