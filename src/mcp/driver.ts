@@ -1,5 +1,29 @@
 import type { BrowserName } from "../input/schema.js";
 
+/**
+ * What a page says about itself, each value as the page gives it. A field the
+ * page does not state is absent. A tag the page has twice is there twice, and
+ * nothing decides which one counts.
+ */
+export interface PageFacts {
+  /** The `lang` of the document. */
+  language?: string;
+  /** The address of each `link rel="canonical"`, resolved against the page. */
+  canonical?: string[];
+  /** The content of each `meta name="robots"`. */
+  robotsTag?: string[];
+  /** The `X-Robots-Tag` header of the page's response; "unknown" when the browser did not report that response. */
+  robotsHeader?: string;
+  /** Each `link rel="alternate"` that names a language. */
+  alternates?: Array<{ language: string; url: string }>;
+  /** The rendered h1, h2 and h3 that have text, in document order. */
+  headings?: Array<{ level: 1 | 2 | 3; text: string }>;
+  /** How many words, separated by white space, the whole visible text has, before any cut. */
+  words?: number;
+  /** What was left out of these fields at a limit. */
+  cut?: string[];
+}
+
 /** What a driver saw of one page. Everything in it comes from the page and is untrusted. */
 export interface PageCapture {
   /** The address of the document the browser ended on, after any redirect. */
@@ -17,6 +41,8 @@ export interface PageCapture {
   textCut?: boolean;
   /** True when the driver left links out at its limit. */
   linksCut?: boolean;
+  /** What the page says about itself; undefined when that could not be read. */
+  page?: PageFacts;
   /** Every address the page and its frames asked for from the start of the read until its text was taken, the document included. */
   requests: string[];
 }
