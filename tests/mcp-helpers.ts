@@ -247,6 +247,13 @@ export function pagesAboutThemselves(neighbour: () => Site, otherwise: http.Requ
         return send("", '<link rel="canonical" href="/one"><link rel="Canonical" href="/two"><link rel="canonical" href="/one"><meta name="robots" content="index"><meta name="ROBOTS" content="noindex">', "<p>Says two things.</p>", { "x-robots-tag": ["noindex", "otherbot: none"] });
       case "/about/relative":
         return send("", '<base href="/deep/"><link rel="canonical" href="page?a=1&amp;b=2"><link rel="alternate" hreflang="es" href="../es/page">', "<p>Relative addresses.</p>");
+      case "/about/spaces":
+        return send("", '<link rel="canonical" href=" /two  spaces ">', "<p>Spaces.</p>");
+      case "/about/boxless-heading":
+        // `display: contents` gives an element no box of its own, and shows what is in it.
+        return send("", "", '<h1 style="display:contents">Shown without a box</h1><p>Two words</p><div style="display:none"><h2 style="display:contents">Not shown</h2></div>');
+      case "/about/boxless-body":
+        return send("", "<style>body { display: contents }</style>", "<h1>Boxless body</h1><p>Two words</p>");
       case "/about/many":
         return send("", "", Array.from({ length: 101 }, (_, i) => `<h2>Part ${i + 1}</h2>`).join(""));
       case "/about/hundred":

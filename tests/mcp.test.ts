@@ -435,7 +435,7 @@ function fakeDriver(captures: Record<string, Partial<PageCapture> | Error>): { d
 
 describe("the navigator's outcomes", () => {
   it("has the limits the README states", () => {
-    expect(LIMITS).toEqual({ textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000 });
+    expect(LIMITS).toEqual({ textChars: 20_000, links: 200, linkTextChars: 200, headings: 100, headingChars: 200, tags: 100, tagChars: 2_000, pageChars: 20_000 });
   });
 
   const grant = parseGrant(["https://a.example"]);
@@ -578,6 +578,33 @@ describe("what a page says about itself, as data", () => {
     expect(facts({ canonical: Array(100).fill("c".repeat(2_000)), headings: Array(100).fill({ level: 2, text: "h".repeat(200) }) })!.cut).toBeUndefined();
   });
 
+  it("is held to 20,000 characters as a whole, filled in order, and says what was left out", () => {
+    const report = (page: unknown, header?: string | null) => withRobotsHeader(facts(page), header).page!;
+    // Headings come before alternates.
+    const headings = Array.from({ length: 100 }, (_, i) => ({ level: 2, text: `${i} ${"h".repeat(100)}` }));
+    const alternates = Array.from({ length: 100 }, (_, i) => ({ language: "es", url: `http://a.test/${i}/${"u".repeat(100)}` }));
+    const some = report({ language: "en", canonical: ["http://a.test/"], robotsTag: ["noindex"], headings, alternates, words: 7 }, "none");
+    expect(some).toMatchObject({ language: "en", canonical: ["http://a.test/"], robotsTag: ["noindex"], robotsHeader: "none", headings, words: 7 });
+    const kept = some.alternates!.length;
+    expect(kept).toBeGreaterThan(10);
+    expect(some.alternates).toEqual(alternates.slice(0, kept));
+    expect(some.cut).toEqual([`the alternates after the first ${kept}: left out, because page is held to 20000 characters`]);
+    expect(JSON.stringify(some).length).toBeLessThanOrEqual(20_000);
+    // Everything at its largest, in characters that JSON writes as six.
+    const long = "\u0001".repeat(3_000);
+    const most = report({ language: long, canonical: Array(101).fill(long), robotsTag: Array(101).fill(long), headings: Array(101).fill({ level: 1, text: long }), alternates: Array(101).fill({ language: long, url: long }), words: Number.MAX_SAFE_INTEGER }, long);
+    expect(JSON.stringify(most).length).toBeLessThanOrEqual(20_000);
+    expect(most).toMatchObject({ language: long.slice(0, 2_000), words: Number.MAX_SAFE_INTEGER });
+    expect(most.cut).toContain("the robots header: left out, because page is held to 20000 characters");
+    // What fits is whole.
+    expect(report({ headings }).cut).toBeUndefined();
+  });
+
+  it("is not read from an answer far over what the limits allow", () => {
+    expect(parsePageContent(JSON.stringify({ text: "x".repeat(4_000_000) })).text).toHaveLength(4_000_000);
+    expect(parsePageContent(JSON.stringify({ text: "x".repeat(5_000_000), page: { words: 1 } }))).toEqual({ url: "", title: "", text: "", textCut: false, links: [], linksCut: false });
+  });
+
   it("tells a robots header that was not there from one the browser did not report", () => {
     expect(withRobotsHeader({ words: 1 }, undefined)).toEqual({ page: { words: 1 } });
     expect(withRobotsHeader({ words: 1 }, null)).toEqual({ page: { words: 1, robotsHeader: "unknown" } });
@@ -587,8 +614,13 @@ describe("what a page says about itself, as data", () => {
     expect(robotsHeaderIn({ "X-Robots-Tag": "noindex" })).toBe("noindex");
     expect(robotsHeaderIn({ "content-type": "text/html" })).toBeUndefined();
     expect(robotsHeaderIn(undefined)).toBeNull();
-    // agent-browser drops headers past 16 KB without a word, so a missing one may have been there.
-    expect(robotsHeaderIn({ "x-large": "x".repeat(16_300) })).toBeNull();
+    // agent-browser keeps 16 KB of headers. It clips the value that does not fit and drops what comes after it,
+    // without a word, so a missing one may have been there.
+    expect(robotsHeaderIn({ "x-large": "x".repeat(16_329) })).toBeNull();
+    expect(robotsHeaderIn({ "x-large": "x".repeat(16_329), "x-robots-tag": "noind" })).toBeNull();
+    // It clips a name at 256 bytes, and two names clipped to the same one leave a single header in a small map.
+    expect(robotsHeaderIn({ "content-type": "text/html", ["x".repeat(256)]: "1" })).toBeNull();
+    expect(robotsHeaderIn({ "content-type": "text/html", ["x".repeat(255)]: "1" })).toBeUndefined();
   });
 });
 
@@ -1288,6 +1320,17 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     });
   }, 60_000);
 
+  it("gives an address as the browser resolves it, spaces included", async () => {
+    expect((await read(`${site.origin}/about/spaces`)).page).toEqual({ canonical: [`${site.origin}/two%20%20spaces`], words: 1 });
+  }, 60_000);
+
+  it("counts a heading or a body without a box of its own as rendered when its text is", async () => {
+    expect((await read(`${site.origin}/about/boxless-heading`)).page).toEqual({ headings: [{ level: 1, text: "Shown without a box" }], words: 6 });
+    const body = await read(`${site.origin}/about/boxless-body`);
+    expect(body).toMatchObject({ outcome: "complete", page: { headings: [{ level: 1, text: "Boxless body" }], words: 4 } });
+    expect(body.text).toContain("Two words");
+  }, 60_000);
+
   it("caps the headings beside the list, and counts the words of the whole text", async () => {
     const many = await read(`${site.origin}/about/many`);
     expect(many).toMatchObject({ outcome: "complete", page: { words: 202, cut: ["the headings were cut at 100"] } });
@@ -1320,9 +1363,15 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(rubbish.page).toEqual({
       canonical: ["http://kept.test/", "x".repeat(2_000)],
       alternates: [{ language: "es", url: "http://kept.test/es" }],
-      headings: Array(98).fill({ level: 2, text: "h".repeat(200) }),
-      cut: ["a canonical address was cut at 2000 characters", "the headings were cut at 100", "a heading's text was cut at 200 characters"],
+      headings: Array(rubbish.page!.headings!.length).fill({ level: 2, text: "h".repeat(200) }),
+      cut: [
+        "a canonical address was cut at 2000 characters",
+        "the headings were cut at 100",
+        "a heading's text was cut at 200 characters",
+        `the headings after the first ${rubbish.page!.headings!.length}: left out, because page is held to 20000 characters`,
+      ],
     });
+    expect(JSON.stringify(rubbish.page).length).toBeLessThanOrEqual(20_000);
   }, 60_000);
 
   it("says the robots header is unknown when the page's response is not known", async () => {
