@@ -62,9 +62,10 @@ export interface Gateway {
    * taking its text, so what a page asks for as it loads has been asked, and
    * reported by the browser, before the page is judged.
    *
-   * What reached the gateway's port while this process stood still is read
-   * first, and counts as new. Past the limit it is read too, and then the wait
-   * ends.
+   * The clock alone never ends the wait. Once the time has passed the gateway
+   * reads its sockets, and what had arrived by then, also while this process
+   * stood still, counts as new. Past the limit it reads all that was waiting,
+   * and then the wait ends.
    */
   quiet(): Promise<void>;
   close(): Promise<void>;
@@ -96,8 +97,14 @@ export const RESOLVE_TIMEOUT_MS = 10_000;
 export const QUIET_MS = 500;
 /** How long a page that keeps asking can hold its own read. */
 export const QUIET_LIMIT_MS = 3_000;
-/** Past that limit, how many times the sockets are read while each time brings something: a page that never stops asking must not hold its read. */
-export const QUIET_LIMIT_TURNS = 100;
+/** How many connections the system holds for the gateway until it accepts them. */
+const BACKLOG = 511;
+/**
+ * Past that limit, how many turns of the event loop may bring something new before the wait ends anyway: a page that
+ * never stops asking must not hold its read. A turn accepts one connection and reads it in the next, and Linux holds
+ * one more than it is told, so this covers every connection that was waiting when the limit passed.
+ */
+export const QUIET_LIMIT_TURNS = BACKLOG + 2;
 /** Headers that are about the hop to this proxy, not about the request. */
 const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-authenticate"]);
 
@@ -298,7 +305,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
 
   await new Promise<void>((ready, failed) => {
     server.once("error", failed);
-    server.listen(0, "127.0.0.1", ready);
+    server.listen(0, "127.0.0.1", BACKLOG, ready);
   });
   const { port } = server.address() as AddressInfo;
   loopbackCanaryUrl = `http://127.0.0.1:${port}${LOOPBACK_CANARY_PATH}`;
@@ -329,8 +336,8 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
           await new Promise((done) => setTimeout(done, wait));
           continue;
         }
-        // The clock alone does not say it: when this process stood still, the timer runs before the sockets are read.
-        // They are read between here and the next `setImmediate`; only when that brought nothing is the browser quiet.
+        // When this process stood still, the timer can run before what arrived meanwhile is read. The event loop reads
+        // the sockets between a timer and the next `setImmediate`; only when that brought nothing is the browser quiet.
         const before = arrivals;
         await new Promise((done) => setImmediate(done));
         if (arrivals === before) return;

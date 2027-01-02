@@ -111,16 +111,18 @@ function tunnel(gateway: Gateway, endpoint: string, path = "/tides"): Promise<{ 
 }
 
 /**
- * Requests that reach the gateway's port while this process, the gateway's own, stands still: another process connects
- * once for each URL, sends its request and ends, and nothing runs here until it has. They wait on the port, unread.
+ * Holds this process, the gateway's own, still while another one connects to the gateway's port, once for each URL, and
+ * sends its request; for an empty URL it only connects. Nothing runs here until that process has ended, so all of it
+ * waits on the port, unread.
  */
-function askWhileStill(gateway: Gateway, urls: string[]): void {
+function standStill(gateway: Gateway, urls: string[]): void {
   const script = `
     const [port, ...urls] = process.argv.slice(1);
     let left = urls.length;
+    const sent = () => --left === 0 && process.exit(0);
     for (const url of urls) {
       const socket = require("node:net").connect(Number(port), "127.0.0.1", () =>
-        socket.write("GET " + url + " HTTP/1.1\\r\\nHost: " + new URL(url).host + "\\r\\n\\r\\n", () => --left === 0 && process.exit(0)));
+        url === "" ? sent() : socket.write("GET " + url + " HTTP/1.1\\r\\nHost: " + new URL(url).host + "\\r\\n\\r\\n", sent));
     }`;
   execFileSync(process.execPath, ["-e", script, new URL(gateway.url).port, ...urls], { timeout: 30_000 });
 }
@@ -356,7 +358,7 @@ describe("the gateway", () => {
     const still = async () => {
       testClock();
       const order: string[] = [];
-      const names = ["one", "two", "three", "four", "five"];
+      const names = ["one", ...Array.from({ length: 119 }, (_, index) => `other-${index}`)];
       const stood = await startGateway(
         parseGrant(names.map((name) => `http://${name}.example`)),
         async (host) => {
@@ -373,7 +375,7 @@ describe("the gateway", () => {
 
     it("reads a request that was already waiting before it says it is quiet, and waits again", async () => {
       const { stood, order, quiet, urls } = await still();
-      askWhileStill(stood, urls.slice(0, 1));
+      standStill(stood, urls.slice(0, 1));
       // The wait is over before anything was read: the timer runs first.
       vi.advanceTimersByTime(200);
       await turns();
@@ -392,8 +394,9 @@ describe("the gateway", () => {
       onTestFinished(() => void socket.destroy());
       await new Promise((done) => socket.once("connect", done));
       await turns();
-      // Handed to the system at once; this process has not read it.
+      // Handed to the system at once, and delivered while this process stands still: it has not read it.
       socket.write(`GET ${urls[0]} HTTP/1.1\r\nHost: one.example\r\n\r\n`);
+      standStill(stood, []);
       vi.advanceTimersByTime(200);
       await turns();
       expect(order).toEqual(["one"]);
@@ -407,9 +410,7 @@ describe("the gateway", () => {
 
     it("counts a connection that was waiting, before its request has come", async () => {
       const { stood, order, quiet } = await still();
-      // Connected by the system at once; this process has not accepted it.
-      const socket = net.connect(Number(new URL(stood.url).port), "127.0.0.1");
-      onTestFinished(() => void socket.destroy());
+      standStill(stood, [""]);
       vi.advanceTimersByTime(200);
       await turns();
       vi.advanceTimersByTime(199);
@@ -422,16 +423,18 @@ describe("the gateway", () => {
 
     it("reads every request that was waiting when its limit has passed too, and then waits no longer", async () => {
       const { stood, order, quiet, urls } = await still();
-      askWhileStill(stood, urls);
+      standStill(stood, urls);
       vi.advanceTimersByTime(1_000);
       await quiet;
-      expect(order).toHaveLength(6);
+      expect(order).toHaveLength(121);
       expect(order.at(-1)).toBe("quiet");
     });
 
     it("says it is quiet past its limit although something new arrives every time it looks", async () => {
       const { stood, order, quiet } = await still();
-      const most = 5 * QUIET_LIMIT_TURNS;
+      const most = 2 * QUIET_LIMIT_TURNS;
+      // The gateway accepts one connection a turn. With these waiting, one more a turn keeps it from ever finding none.
+      standStill(stood, Array<string>(50).fill(""));
       let asked = 0;
       const ask = () => {
         if (order.length > 0 || asked === most) return;
@@ -444,6 +447,8 @@ describe("the gateway", () => {
       ask();
       vi.advanceTimersByTime(1_000);
       await quiet;
+      // It ended at its bound: not before, for want of something new, and not after the last one was asked.
+      expect(asked).toBeGreaterThanOrEqual(QUIET_LIMIT_TURNS);
       expect(asked).toBeLessThan(most);
     });
   });
