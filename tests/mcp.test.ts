@@ -605,6 +605,7 @@ interface ScriptedRequest {
   isNavigationRequest(): boolean;
   frame(): object;
   redirectedFrom(): null;
+  failure(): null;
   response(): Promise<ScriptedResponse>;
 }
 interface ScriptedResponse {
@@ -637,7 +638,7 @@ function scriptedTab() {
   let wanted: () => void = () => undefined;
   const make = (url: string, navigation: boolean): ScriptedRequest => {
     const response: ScriptedResponse = { url: () => url, status: () => 200, request: () => request };
-    const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, frame: () => frame, redirectedFrom: () => null, response: async () => response };
+    const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, frame: () => frame, redirectedFrom: () => null, failure: () => null, response: async () => response };
     return request;
   };
   /**

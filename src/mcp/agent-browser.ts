@@ -1,8 +1,8 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromiumExecutablePath } from "../browser/launch.js";
 import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
@@ -18,16 +18,18 @@ import { parsePageContent, READ_PAGE, withoutFragment } from "./page.js";
  * with the gateway as its proxy and turns its JSON into a `PageCapture`.
  *
  * It uses six agent-browser commands and no other: `open`, `get`,
- * `network requests`, `console`, `eval` and `close`. `eval` is sent one script,
- * the fixed one in `page.ts`, because agent-browser's own `get text` answers
+ * `network requests`, `console`, `eval` and `close`. `eval` is sent the
+ * fixed script in `page.ts`, because agent-browser's own `get text` answers
  * with hidden text when a page shows none, and its snapshot gives links in no
- * fixed order. A second fixed script, `NOTE_SOCKETS`, is registered for every
+ * fixed order; on Chromium's own error page it is sent `ERROR_CODE` instead. A
+ * third fixed script, `NOTE_SOCKETS`, is registered for every
  * document, because agent-browser does not list a WebSocket among a page's
  * requests. Nothing a tool caller writes becomes a script or a selector.
  *
  * agent-browser runs with its own empty home directory and a cleaned
  * environment, so a configuration file or a `NO_PROXY` variable on this
- * machine cannot add a route around the gateway.
+ * machine cannot add a route around the gateway. On Linux one thing of the real
+ * home is in it: the certificate store, see `CERTIFICATE_STORE`.
  */
 
 /** Chromium sends loopback requests direct unless its proxy bypass list says otherwise. */
@@ -52,6 +54,14 @@ const CHROMIUM_ARGS = [
   "--no-first-run",
 ];
 
+/**
+ * Where Chromium on Linux looks, under its home, for the certificate
+ * authorities this machine's user added. Without it in the private home, a page
+ * the user's own Chromium opens would be refused here. On macOS the keychain is
+ * asked, whatever the home is.
+ */
+const CERTIFICATE_STORE = ".pki";
+
 const COMMAND_TIMEOUT_MS = 60_000;
 /** The statuses a browser follows to another address. */
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
@@ -60,6 +70,8 @@ export const IDLE_TIMEOUT_MS = 5 * 60_000;
 const IDLE_TIMEOUT = `${IDLE_TIMEOUT_MS / 60_000}m`;
 /** Where Chromium is when a navigation got no page to show. */
 const ERROR_PAGE = "chrome-error:";
+/** What Chromium's error page is about, as it names it itself: `net::ERR_CERT_AUTHORITY_INVALID`. Asked only on that page, which no site writes. */
+const ERROR_CODE = "String(globalThis.loadTimeDataRaw?.errorCode ?? '')";
 
 /**
  * agent-browser reports a page's requests and leaves its WebSockets out. This
@@ -117,6 +129,8 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
   const home = await mkdtemp(join(tmpdir(), "nv-"));
   const socketsScript = join(home, "sockets.js");
   await writeFile(socketsScript, NOTE_SOCKETS);
+  const certificates = join(homedir(), CERTIFICATE_STORE);
+  if (process.platform === "linux" && existsSync(certificates)) await symlink(certificates, join(home, CERTIFICATE_STORE));
   const env = cleanEnvironment(home);
   const session = "navvi";
   // Every command carries the launch settings, so a browser agent-browser has to start again starts behind the gateway too.
@@ -234,10 +248,11 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       // As after a failed load, the document it asked for is the address that matters, and nothing of the error page is the page's.
       const last = lastDocument(requests);
       const status = typeof last?.status === "number" ? last.status : null;
+      const code = /^(?:net::)?ERR_[A-Z0-9_]+$/.exec(text(record((await one(["eval", ERROR_CODE])).data).result))?.[0];
       return {
         url: text(last?.url) || url,
         status,
-        ...(status === null ? { failure: "the browser showed its own error page" } : {}),
+        ...(status === null ? { failure: `the browser showed its own error page${code === undefined ? "" : `: ${code}`}` } : {}),
         title: "",
         text: "",
         links: [],

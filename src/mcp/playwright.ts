@@ -275,7 +275,11 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
           const outside = documents.find((document) => !options.granted(document));
           if (outside !== undefined) return { ...failed("the page sent the tab to an address outside the grant"), url: outside };
           if (arrived() && sentOn === settled) break;
-          if (Date.now() >= deadline) return failed("the page sent the tab to another address, and that address had not loaded");
+          if (Date.now() >= deadline) {
+            // The browser's own word for it, when it gave one: a certificate it does not trust, a connection refused.
+            const why = sentOnLast?.failure()?.errorText;
+            return failed(`the page sent the tab to another address, and that address had not loaded${why === undefined ? "" : `: ${why}`}`);
+          }
           settled = sentOn;
           await new Promise((done) => setTimeout(done, ARRIVAL_POLL_MS));
         }
