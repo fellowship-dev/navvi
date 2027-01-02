@@ -383,13 +383,16 @@ describe("closing the gateway, seen from the site", () => {
     const ask = async (order: "close first" | "answer first") => {
       const answers: Array<(addresses: string[]) => void> = [];
       const direct = await startGateway(parseGrant([origin], ["harbour.example"]), () => new Promise((found) => answers.push(found)));
-      send(direct.url, get(`${origin}/`));
-      send(direct.url, connect(origin));
-      expect(await within2s(() => answers.length === 2)).toBe(true);
-      if (order === "close first") await direct.close();
-      for (const found of answers) found(["127.0.0.1"]);
-      await settle(300);
-      await direct.close().catch(() => undefined);
+      try {
+        send(direct.url, get(`${origin}/`));
+        send(direct.url, connect(origin));
+        expect(await within2s(() => answers.length === 2)).toBe(true);
+        if (order === "close first") await direct.close();
+        for (const found of answers) found(["127.0.0.1"]);
+        await settle(300);
+      } finally {
+        await direct.close().catch(() => undefined);
+      }
     };
     try {
       await ask("close first");

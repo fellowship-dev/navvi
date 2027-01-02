@@ -338,7 +338,7 @@ $ navvi gateway --allow-origin https://example.com
 {"proxy":"http://127.0.0.1:49152","granted":["https://example.com"]}
 ```
 
-The port is a new one each time. From another terminal:
+The system picks a free port at each start. From another terminal:
 
 ```bash
 curl --proxy http://127.0.0.1:49152 https://example.com/
