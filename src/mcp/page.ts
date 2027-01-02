@@ -38,6 +38,8 @@ export const READ_PAGE = `(() => {
   const squeeze = (value) => String(value || "").replace(/\\s+/g, " ").trim();
   const body = document.body;
   const text = rendered(body) ? String(body.innerText || "").trim() : "";
+  // A cut never falls inside a character that takes two places.
+  const held = text.length > ${LIMITS.heldChars} && /[\\uD800-\\uDBFF]/.test(text.charAt(${LIMITS.heldChars} - 1)) ? ${LIMITS.heldChars} - 1 : ${LIMITS.heldChars};
   const links = [];
   let linksCut = false;
   for (const anchor of document.querySelectorAll("a[href]")) {
@@ -73,7 +75,7 @@ export const READ_PAGE = `(() => {
       words: (text.match(/\\S+/g) || []).length,
     };
   } catch {}
-  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, ${LIMITS.textChars}), textCut: text.length > ${LIMITS.textChars}, links, linksCut, page });
+  return JSON.stringify({ url: String(location.href), title: String(document.title), text: text.slice(0, held), textCut: text.length > held, links, linksCut, page });
 })()`;
 
 export interface PageContent {
@@ -167,8 +169,8 @@ export function withRobotsHeader(page: PageFacts | undefined, header: string | u
   return { page: { language, canonical, robotsTag, robotsHeader, headings, alternates, words: page.words, cut: cut.length > 0 ? cut : undefined } };
 }
 
-/** An answer longer than this is not parsed. It is many times what ordinary text at every limit gives; only a page that answers in the script's place, or one with addresses of many thousand characters, goes over. */
-const ANSWER_CHARS = 5_000_000;
+/** An answer longer than this is not parsed. It has room for the text and every field at their limits with each character escaped; only a page that answers in the script's place, or one with addresses of many thousand characters, goes over. */
+const ANSWER_CHARS = 8_000_000;
 
 /**
  * Reads the script's answer. The script runs where the page's own code runs,
