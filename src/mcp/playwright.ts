@@ -133,9 +133,11 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
    * tab away can be reported before the document and the load of the page that made it. A load counted from the
    * moment of that request was then the sender's own, and the page the tab was sent to was read before it had loaded.
    *
-   * One question is open at a time. It is asked before the document it is about is shown, here and again as each
-   * document is shown, so none is missed, and it is answered when that document is shown, so none is left waiting
-   * for a load that does not come. No time limit: nothing waits for the answer but a read, which has its own.
+   * One question waits for the next document at a time. It is asked before that document is shown, here and again
+   * as each document is shown, so none is missed. Playwright answers it once the document is shown and it has looked
+   * up that document's response, so none is left waiting for a load that does not come; for that moment the answer
+   * of one document can still be on its way while the question about the next is open. No time limit: nothing waits
+   * for an answer but a read, which has its own.
    */
   function expectDocument(): void {
     const asked = page.waitForNavigation({ waitUntil: "commit", timeout: 0 });

@@ -614,6 +614,7 @@ interface ScriptedResponse {
 }
 interface Question {
   answer: (response: ScriptedResponse | null) => void;
+  refuse: (error: Error) => void;
   untilLoad: boolean;
 }
 
@@ -639,15 +640,20 @@ function scriptedTab() {
     const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, frame: () => frame, redirectedFrom: () => null, response: async () => response };
     return request;
   };
-  /** The questions open now are about what the tab shows next; one asked while that is reported is about the time after. */
-  const answerOpen = (response: ScriptedResponse | null): void => {
+  /**
+   * The questions open now are about what the tab shows next; one asked while that is reported is about the time
+   * after. Returns what gives them their answer: Playwright looks the response up after the document is reported.
+   */
+  const reportDocument = (response: ScriptedResponse | null): (() => void) => {
     const about = open;
     open = [];
     reports.emit("framenavigated", frame);
-    for (const question of about) {
-      if (question.untilLoad) untilLoad.push(() => question.answer(response));
-      else question.answer(response);
-    }
+    return () => {
+      for (const question of about) {
+        if (question.untilLoad) untilLoad.push(() => question.answer(response));
+        else question.answer(response);
+      }
+    };
   };
   const page = {
     on: (name: string, listener: (...args: unknown[]) => void) => reports.on(name, listener),
@@ -656,7 +662,7 @@ function scriptedTab() {
     isClosed: () => false,
     context: () => ({ browser: () => null }),
     goto: () => new Promise<ScriptedResponse>((done) => ((opening = done), wanted())),
-    waitForNavigation: (options?: { waitUntil?: string }) => new Promise<ScriptedResponse | null>((answer) => open.push({ answer, untilLoad: options?.waitUntil !== "commit" })),
+    waitForNavigation: (options?: { waitUntil?: string }) => new Promise<ScriptedResponse | null>((answer, refuse) => open.push({ answer, refuse, untilLoad: options?.waitUntil !== "commit" })),
     evaluate: async () => JSON.stringify({ ...shows, text: `The text of ${shows.title}.`, textCut: false, links: [], linksCut: false }),
   };
   return {
@@ -674,13 +680,21 @@ function scriptedTab() {
     },
     /** The tab shows the document that answers `request`. */
     async showsDocument(request: ScriptedRequest, title: string) {
+      (await this.showsDocumentUnnamed(request, title))();
+    },
+    /** The same, but the question about this document is answered only when the test calls what this returns. */
+    async showsDocumentUnnamed(request: ScriptedRequest, title: string) {
       shows = { url: request.url(), title };
-      answerOpen(request === pending ? await request.response() : null);
+      return reportDocument(request === pending ? await request.response() : null);
+    },
+    /** The page the tab asked for does not come: the open questions fail, and no document is reported. */
+    failsToShow() {
+      for (const question of open.splice(0)) question.refuse(new Error("the navigation failed"));
     },
     /** The address changes inside the document the tab shows. */
     movesInside(url: string) {
       shows = { ...shows, url };
-      answerOpen(null);
+      reportDocument(null)();
     },
     /** The document the tab shows has loaded. */
     loads() {
@@ -766,6 +780,52 @@ describe("a page that sends the tab on, when the browser reports the request fir
     await vi.advanceTimersByTimeAsync(100);
     expect(await next).toMatchObject({ url: "http://a.test/tides", status: 200, title: "Tides" });
     expect(tab.questions()).toBe(1);
+  });
+
+  it("counts a load from when the document was shown, though its request is named after the load", async () => {
+    const tab = scriptedTab();
+    const driver = drive(tab);
+    const asked = tab.opens();
+    const reading = driver.read("http://a.test/sender");
+    await asked;
+    const sender = tab.asks("http://a.test/sender");
+    await tab.showsDocument(sender, "Sender");
+    tab.loads();
+    const next = tab.asks("http://a.test/next");
+    // The next page is shown and loads before Playwright has said which request it answers.
+    const name = await tab.showsDocumentUnnamed(next, "Next");
+    tab.loads();
+    name();
+    await tab.opened(sender);
+    // Past the read's limit: a load counted from when the request was named never comes, and the read gives up.
+    await vi.advanceTimersByTimeAsync(10_100);
+    const capture = await reading;
+    expect(capture.failure).toBeUndefined();
+    expect(capture).toMatchObject({ url: "http://a.test/next", status: 200, title: "Next" });
+  });
+
+  it("asks again after a page the tab was sent to did not come", async () => {
+    const tab = scriptedTab();
+    const driver = drive(tab);
+    const asked = tab.opens();
+    const reading = driver.read("http://a.test/sender");
+    await asked;
+    const sender = tab.asks("http://a.test/sender");
+    await tab.showsDocument(sender, "Sender");
+    tab.loads();
+    // The page sends the tab to an address that fails, and then to one that loads.
+    tab.asks("http://a.test/gone");
+    tab.failsToShow();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tab.questions()).toBe(1);
+    const next = tab.asks("http://a.test/next");
+    await tab.showsDocument(next, "Next");
+    tab.loads();
+    await tab.opened(sender);
+    await vi.advanceTimersByTimeAsync(10_100);
+    const capture = await reading;
+    expect(capture.failure).toBeUndefined();
+    expect(capture).toMatchObject({ url: "http://a.test/next", status: 200, title: "Next" });
   });
 });
 
