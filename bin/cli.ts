@@ -443,6 +443,7 @@ export async function main(argv: readonly string[], io: CliIo): Promise<number> 
   }
   try {
     if (args.command === "mcp") return await mcp(args, io);
+    if (args.command === "gateway") return await gateway(args, io);
     if (args.command === "spec") return await spec(args, io);
     if (args.command === "make") return await make(args, io);
     return await execute(args, io);
@@ -498,6 +499,20 @@ async function mcp(args: CliArgs, io: CliIo): Promise<number> {
       return EXIT.configuration;
     }
     throw error;
+  }
+}
+
+/** `navvi gateway`: stdout carries the one line that says where the proxy is. A wrong grant ends here, before a port exists. */
+async function gateway(args: CliArgs, io: CliIo): Promise<number> {
+  const command = args.gatewayCommand;
+  if (!command) throw new Error("navvi gateway was parsed without its arguments");
+  const { GrantError, runGateway } = await import("../src/mcp/gateway-command.js");
+  try {
+    await runGateway({ ...command, stdout: io.stdout });
+    return EXIT.ok;
+  } catch (error) {
+    if (error instanceof GrantError) throw new CliError(error.message);
+    throw new CliError(`navvi gateway stopped: ${error instanceof Error ? error.message : String(error)}`, EXIT.short);
   }
 }
 

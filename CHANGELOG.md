@@ -22,6 +22,16 @@ One compiler, Jev first.
   that port. When a page sends the tab to an address that fails, `reason` names
   the browser's error when it reports one. A certificate the browser does not accept is always
   `blocked`; the README says where each browser looks for a company's authority.
+- **`navvi gateway`.** The proxy of `navvi mcp` as a command of its own, for code
+  that reads pages without a browser. It takes the same `--allow-origin` and
+  `--allow-private-host`, prints the proxy's address and the granted origins as
+  one line of JSON, and runs until it is stopped. Every refusal of the grant, in
+  `navvi mcp` too, now carries the header `x-navvi-refused` with the reason:
+  `outside-grant`, `private-address` or `name-not-resolved`. Over http the proxy
+  removes that header from what a site answers. A malformed request (400) and a
+  tunnel closed because it was used for the wrong scheme are not marked. Closing
+  the proxy now also ends its connections to the sites, and a name found after
+  that opens none.
 - **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
   is no default provider and no fallback. `local-process`, the browser the
   server starts itself, is the one built in, and behaves as before.

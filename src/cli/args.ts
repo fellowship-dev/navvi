@@ -14,7 +14,7 @@ export const NOTIFY_CHANNELS = ["console", "telegram"] as const;
  * and default one — `navvi "<prompt>" <url...>` — so every existing invocation
  * keeps parsing exactly as it did.
  */
-export const COMMANDS = ["run", "spec", "heuristics", "make", "secrets", "mcp"] as const;
+export const COMMANDS = ["run", "spec", "heuristics", "make", "secrets", "mcp", "gateway"] as const;
 export type Command = (typeof COMMANDS)[number];
 const SUBCOMMANDS: readonly string[] = ["spec", "heuristics", "make"];
 
@@ -32,10 +32,14 @@ export interface SecretsArgs {
   bundleIn: string | undefined;
 }
 
-/** `navvi mcp`: the origins the server may reach, and the browser it reads them with. */
-export interface McpArgs {
+/** `navvi gateway`: the grant, as written. */
+export interface GrantArgs {
   allowOrigins: string[];
   allowPrivateHosts: string[];
+}
+
+/** `navvi mcp`: the origins the server may reach, and the browser it reads them with. */
+export interface McpArgs extends GrantArgs {
   browser: BrowserName | undefined;
   /** `--provider`, as written. There is no default. */
   provider: string | undefined;
@@ -137,6 +141,8 @@ export interface CliArgs {
   secretsCommand?: SecretsArgs | undefined;
   /** Set only under `navvi mcp`. */
   mcpCommand?: McpArgs | undefined;
+  /** Set only under `navvi gateway`. */
+  gatewayCommand?: GrantArgs | undefined;
 }
 
 export type ParseResult = { ok: true; args: CliArgs } | { ok: false; error: string };
@@ -272,7 +278,7 @@ export function parseArgs(argv: readonly string[]): ParseResult {
     // Only the very first token selects a command, so a prompt is never eaten by one.
     let start = 0;
     if (argv[0] === "secrets") return { ok: true, args: parseSecretsArgs(argv.slice(1), args) };
-    if (argv[0] === "mcp") return { ok: true, args: parseMcpArgs(argv.slice(1), args) };
+    if (argv[0] === "mcp" || argv[0] === "gateway") return { ok: true, args: parseGrantArgs(argv[0], argv.slice(1), args) };
     if (argv.length > 0 && SUBCOMMANDS.includes(argv[0]!)) {
       args.command = argv[0] as Command;
       start = 1;
@@ -388,22 +394,24 @@ function parseSecretsArgs(argv: readonly string[], args: CliArgs): CliArgs {
  * `navvi mcp` has its own small grammar, like `navvi secrets`: the grant and
  * the browser, nothing else. It takes no prompt, no URL and no run flag, so a
  * flag that means something to a crawl cannot be mistaken for part of a grant.
+ * `navvi gateway` takes the grant alone, written the same way.
  */
-function parseMcpArgs(argv: readonly string[], args: CliArgs): CliArgs {
-  args.command = "mcp";
+function parseGrantArgs(command: "mcp" | "gateway", argv: readonly string[], args: CliArgs): CliArgs {
+  args.command = command;
+  const flags = ["--help", "--allow-origin", "--allow-private-host", ...(command === "mcp" ? ["--browser", "--provider", "--headed"] : [])];
   const out: McpArgs = { allowOrigins: [], allowPrivateHosts: [], browser: undefined, provider: undefined, headed: false };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i]!;
     const eq = token.startsWith("--") ? token.indexOf("=") : -1;
     const flag = eq >= 0 ? token.slice(0, eq) : token;
+    if (!flags.includes(flag)) {
+      throw new Error(token.startsWith("--") ? `navvi ${command} does not take ${flag}` : `navvi ${command}: unexpected "${token}"; origins are given with --allow-origin`);
+    }
     if (flag === "--help" || flag === "--headed") {
       if (eq >= 0) throw new Error(`${flag} takes no value`);
       if (flag === "--help") args.help = true;
       else out.headed = true;
       continue;
-    }
-    if (!["--allow-origin", "--allow-private-host", "--browser", "--provider"].includes(flag)) {
-      throw new Error(token.startsWith("--") ? `navvi mcp does not take ${flag}` : `navvi mcp: unexpected "${token}"; origins are given with --allow-origin`);
     }
     let value: string;
     if (eq >= 0) {
@@ -422,7 +430,8 @@ function parseMcpArgs(argv: readonly string[], args: CliArgs): CliArgs {
       out.provider = value;
     } else out.browser = oneOf(flag, value, BROWSERS);
   }
-  args.mcpCommand = out;
+  if (command === "mcp") args.mcpCommand = out;
+  else args.gatewayCommand = { allowOrigins: out.allowOrigins, allowPrivateHosts: out.allowPrivateHosts };
   return args;
 }
 
@@ -552,6 +561,7 @@ export function usage(): string {
        navvi heuristics [<id>] [--json]
        navvi secrets seal --name <n> --from gopass:<entry>|env:<VAR>|file:<json> ... [--out <file>]
        navvi secrets list [--in <file>]
+       navvi gateway --allow-origin <origin> ... [--allow-private-host <host> ...]
        navvi mcp --provider local-process --allow-origin <origin> ... [--browser camoufox|chromium]
 
 Compile it once so you never drive it again. Prompt in, JSON out; the second
@@ -593,6 +603,11 @@ Commands
                             default and no fallback. local-process is a browser this server starts on this
                             machine. See docs/providers.md in the repository.
                             --browser and --headed as below. Takes no other flag.
+  gateway                   The proxy navvi mcp gives its browser, alone, for code that reads pages
+                            without one. Prints {"proxy":"http://127.0.0.1:<port>","granted":[...]} on one
+                            line and runs until it is stopped (Ctrl-C or SIGTERM). It starts no browser.
+                            Takes --allow-origin and --allow-private-host as mcp does, --help, and no
+                            other flag.
 
 Input
   <prompt>                  What to extract or do, in plain words. Optional when --mode and --fields are given.

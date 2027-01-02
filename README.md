@@ -321,9 +321,60 @@ refused one may be missing from `refused`. A request a page makes later than
 that half second is refused like any other and may be missing from the result. The grant covers HTTP, HTTPS and WebSocket requests. WebRTC is held by
 browser settings, not by the proxy: the server starts its browsers with them,
 and no test sends WebRTC traffic. The browser's own DNS lookups are not filtered. Another program on the
-same machine can use the proxy port while the server runs, and reaches only the
-granted origins through it. Page text is untrusted: the tool returns it as data,
+same machine can use the proxy port while the server runs, and through it
+connects only to the granted hosts and ports
+([what that holds and what it does not](#the-proxy-alone-navvi-gateway)). Page text is untrusted: the tool returns it as data,
 and what your agent does with it is your agent's policy.
+
+### The proxy alone: `navvi gateway`
+
+For code that reads public pages without a browser. `navvi gateway` starts the
+proxy of `navvi mcp` by itself, under the same grant and the same
+`--allow-origin` and `--allow-private-host`. It starts no browser and needs none
+installed. It prints one line of JSON and runs until you stop it (Ctrl-C or
+SIGTERM), which closes the port and every connection:
+
+```console
+$ navvi gateway --allow-origin https://example.com
+{"proxy":"http://127.0.0.1:49152","granted":["https://example.com"]}
+```
+
+The system picks a free port at each start. From another terminal:
+
+```bash
+curl --proxy http://127.0.0.1:49152 https://example.com/
+```
+
+A request outside the grant is answered by the proxy and never sent. Every
+refusal of the grant carries the header `x-navvi-refused`, which says why:
+
+| `x-navvi-refused` | Status | Meaning |
+|---|---|---|
+| `outside-grant` | 403 | The origin was not given with `--allow-origin`. |
+| `private-address` | 403 | The name is granted and resolves to a private address; `--allow-private-host` allows it. |
+| `name-not-resolved` | 502 | The name is granted and did not resolve within ten seconds. |
+
+- **http:** the header is always the proxy's. It is removed from what a site answers.
+- **https, or any tunnel:** look for the header in the proxy's answer to `CONNECT`.
+  The proxy does not read or change what comes through an open tunnel, so a header
+  in there is the site's.
+- **Not marked:** a malformed request gets a 400. A tunnel opened to a granted
+  port and then used for the scheme that was not granted is closed, with nothing
+  passed on. A 502 without the header means the granted site could not be reached
+  or, over http, is the site's own.
+
+What to know before you use it:
+
+- **Any program on this machine can use the port while the command runs.** There
+  is no password. Through it a program connects only to the granted hosts and
+  ports. An ordinary client, such as `curl` or `fetch`, asks there for the site in
+  the address. A program that writes its own requests inside a tunnel can name
+  another site that the same server answers for, and the proxy does not see that.
+- It holds only what is sent through it. Code that ignores the proxy setting
+  connects directly.
+- It does not read `robots.txt`. Your code has to.
+- It does not follow redirects. Your code gets the redirect, and following it to
+  an origin that was not granted is refused like any other request.
 
 ## Choosers
 
@@ -393,7 +444,8 @@ Apify or any server and logins replay unattended, no gpg needed. See
 
 ## More
 
-- [MCP server](#mcp-server) — `navvi mcp`, one `navigate` tool held to the origins you grant.
+- [MCP server](#mcp-server) — `navvi mcp`, one `navigate` tool held to the origins you grant;
+  [`navvi gateway`](#the-proxy-alone-navvi-gateway), its proxy for code without a browser.
 - [Running on Apify](docs/apify.md) — the actor, residential proxies, pay-per-event.
 - [`navvi spec` and `navvi heuristics`](SKILL.md#two-commands-that-read-no-page) — the
   brief as a spec with its open questions, and the rules that decide what a model is asked.
