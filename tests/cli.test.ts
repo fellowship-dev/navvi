@@ -718,10 +718,10 @@ describe("agent surfaces (R35)", () => {
     expect(skill).toContain("docs/measurements.md");
   });
 
-  it("SKILL.md names each command in COMMANDS, and llms.txt names navvi mcp", () => {
+  it("SKILL.md names each explicit command in COMMANDS, and llms.txt names navvi mcp", () => {
     const skill = readFileSync(join(REPO, "SKILL.md"), "utf8");
     // `run` is the default and is never typed.
-    const unnamed = COMMANDS.filter((command) => command !== "run" && !new RegExp(`\\bnavvi ${command}\\b`).test(skill));
+    const unnamed = COMMANDS.filter((command) => command !== "run" && !new RegExp(`(?<![\\w-])navvi ${command}(?![\\w-])`).test(skill));
     expect(unnamed).toEqual([]);
     expect(readFileSync(join(REPO, "llms.txt"), "utf8")).toContain("`navvi mcp`");
   });
