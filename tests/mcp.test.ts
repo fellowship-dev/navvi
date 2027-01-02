@@ -1153,10 +1153,10 @@ function holdDocumentReports(page: Page) {
   const session = tab.delegate._session;
   const pass = session.emit.bind(session);
   const held = new Map<string, { free: boolean; reports: Array<() => void> }>();
-  let documentsToo = false;
+  let documentsLeft = Infinity;
   let failing = false;
   session.emit = (name, event) => {
-    if (documentsToo && name === "Page.navigationCommitted") return true;
+    if (name === "Page.navigationCommitted" && event.frameId === tab.mainFrame()._id && --documentsLeft < 0) return true;
     if (!name.startsWith("Network.") || event.requestId === undefined) return pass(name, event);
     if (name === "Network.requestWillBeSent" && event.navigationId !== undefined && event.frameId === tab.mainFrame()._id) held.set(event.requestId, { free: false, reports: [] });
     const own = held.get(event.requestId);
@@ -1177,8 +1177,8 @@ function holdDocumentReports(page: Page) {
         for (const report of one.reports.splice(0)) report();
       }
     },
-    /** From now on the test is not told of a document the tab shows. */
-    holdDocuments: () => void (documentsToo = true),
+    /** From now on Playwright is told of the next `count` documents the tab shows, and of none after them. */
+    holdDocuments: (count = 0) => void (documentsLeft = count),
     /** What is released from now on says that the request broke off after its answer began. */
     failRequests: () => void (failing = true),
   };
@@ -1210,6 +1210,9 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
           return send(302, "", undefined, "/plain");
         case "/hop-to-itself":
           return time === 1 ? send(302, "", undefined, url) : send(200, text("After the hop"));
+        case "/hop-to-a-hop":
+          // Both answers are redirects by their status; the second names no address, so the browser shows it.
+          return time === 1 ? send(302, "", "redirect", url) : send(302, text("Stays"));
         case "/twice":
           return send(200, text("Twice"), time === 1 ? "first" : undefined);
         case "/reloads":
@@ -1217,6 +1220,11 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
           return send(200, text("Reloads", time === 1 ? "<script>location.reload()</script>" : ""), time === 1 ? "first" : undefined);
         case "/reloads-broken":
           return time === 1 ? send(200, text("Reloads", "<script>location.reload()</script>")) : send(503, text("Busy"));
+        case "/reloads-loaded":
+          // Loads itself again as soon as it has loaded.
+          return send(200, text("Reloads loaded", time === 1 ? "<script>addEventListener('load', () => setTimeout(() => location.reload(), 0))</script>" : ""), time === 1 ? undefined : "second");
+        case "/renames":
+          return send(200, text("Renames", "<script>history.replaceState({}, '', location.href)</script>"), "noarchive");
         case "/reloads-late":
           // After the text was taken, which is at most three seconds after the load, and before the read stops waiting.
           return send(200, text("Reloads late", time === 1 ? "<script>addEventListener('load', () => setTimeout(() => location.reload(), 3500))</script>" : ""), time === 1 ? undefined : "second");
@@ -1302,6 +1310,30 @@ describe.runIf(process.env.NAVVI_TEST_PROVIDER === undefined && defaultBrowser(p
   it.concurrent("does not take a redirect's answer when the redirect has the page's own address", async () => {
     const { read } = await tab((reports) => reports.release(0, 1));
     expectUnknown(await read("/hop-to-itself"), "After the hop");
+  });
+
+  it.concurrent("does not take a redirect's answer when the page was answered with the same status", async () => {
+    const { read } = await tab((reports) => reports.release(0, 1));
+    expectUnknown(await read("/hop-to-a-hop"), "Stays");
+  });
+
+  it.concurrent("has the status of a page that sets its own address again as it loads", async () => {
+    const { read } = await tab((reports) => reports.release());
+    const page = await read("/renames");
+    expect(page, JSON.stringify(page)).toMatchObject({ outcome: "complete", status: 200, page: { robotsHeader: "noarchive" } });
+  });
+
+  it.concurrent("takes no answer from a reload whose document is not reported yet", async () => {
+    // The next document's request is reported, answered and finished while the first document is, as far as is known, still shown.
+    const { read, reports } = await tab(() => undefined);
+    reports.holdDocuments(1);
+    const passing = setInterval(() => reports.release(1), 5);
+    try {
+      expectUnknown(await read("/reloads-loaded"), "Reloads loaded");
+    } finally {
+      clearInterval(passing);
+    }
+    expect(asked["GET /reloads-loaded"]).toBe(2);
   });
 
   it.concurrent("takes no answer from the read before", async () => {
