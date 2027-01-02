@@ -63,7 +63,7 @@ export async function deadOrigin(): Promise<string> {
 
 /**
  * The made-up site the tests read. `outsider` is the server that stands for every origin that was not granted; the
- * pages point at it. `afterWorker` holds the answers kept back until the service worker of `/worker` has run.
+ * pages point at it. `afterWorker` holds the answers kept back until the worker of `/worker` or `/shared-worker` has run.
  */
 export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void> = []): http.RequestListener {
   return function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
@@ -204,6 +204,19 @@ export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void>
           <script>navigator.serviceWorker.register("/sw.js").catch(() => {});</script>`));
       case "/sw.js":
         return send(200, `self.addEventListener("install", (event) => { self.skipWaiting(); event.waitUntil(fetch("${out}/from-worker").catch(() => {}).then(() => fetch("/worker-ran")).catch(() => {})); });`, { "content-type": "text/javascript" });
+      case "/shared-worker":
+        return send(200, html("Shared worker", `<h1>Shared worker</h1><p>This page starts a shared worker.</p><img src="/after-worker" alt="">
+          <script>new SharedWorker("/shared.js");</script>`));
+      case "/shared.js":
+        // Asks in every way a worker has, one after the other: first the other origin, then its own, which shows that each way works here.
+        return send(200, `const ask = async (base) => {
+            try { importScripts(base + "/shared-part.js"); } catch {}
+            await fetch(base + "/shared-fetch", { mode: "no-cors" }).catch(() => {});
+            await new Promise((done) => { try { const socket = new WebSocket(base.replace("http", "ws") + "/shared-socket"); socket.onclose = socket.onerror = done; } catch { done(); } });
+            await new Promise((done) => { const events = new EventSource(base + "/shared-events"); events.onopen = events.onerror = () => { events.close(); done(); }; });
+          };
+          ask("${out}").then(() => ask(self.location.origin)).then(() => fetch("/shared-worker-ran"));`, { "content-type": "text/javascript" });
+      case "/shared-worker-ran":
       case "/worker-ran":
         for (const answer of afterWorker.splice(0)) answer();
         return send(200, "ok");
