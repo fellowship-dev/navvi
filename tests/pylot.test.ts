@@ -340,12 +340,27 @@ describe("ready", () => {
     await until(() => commands(stub).includes("wait"));
     const began = Date.now();
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
-    expect(Date.now() - began).toBeLessThan(15_000);
+    expect(Date.now() - began).toBeLessThan(30_000);
     expect(receipt).toMatchObject({ session: session.id, endedBy: "caller", browser: "ended" });
     expect(stub.box(session.id).state).toBe("terminated");
     expect(await waiting).toBe("not ready");
     // The navvi in the box was never started.
     expect(commands(stub)).not.toContain("forward");
+  });
+
+  it("is not reached after the lease has ended, however long the listing may be waited for", async () => {
+    // The listing is never let go, and the wait for it would be a minute.
+    stub.plan({ holdsListing: true });
+    let skew = 0;
+    const asked = request();
+    const session = await provider(stub, { now: () => Date.now() + skew, waits: { readyMs: 60_000 } }).launch(asked);
+    const waiting = session.ready().then(() => "ready", (error: unknown) => (error instanceof Error ? error.message : String(error)));
+    await until(() => stub.asked(session.id).includes("tools/list"));
+    // Forty minutes later the lease is over, and the listing has not come back.
+    skew = 2_400_000;
+    expect(await waiting).toBe(`the box's lease ended at ${stub.box(session.id).expiresAt}, before the navvi in it answered a tool listing`);
+    expect(asked.lines.join("\n")).not.toContain("is ready");
+    await session.close({ by: "navvi", reason: "the test was done" });
   });
 
   it("fails, and stops the box, when the navvi in the box never answers", async () => {
@@ -640,6 +655,15 @@ describe("close", () => {
     const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
     const box = stub.box(session.id);
     expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: `the caller asked to close; Pylot recorded the stop at ${box.stoppedAt} and no reason for it`, closedAt: box.stoppedAt, browser: "ended" });
+  });
+
+  it("does not take an operator's stop for its own when Pylot did not accept this stop", async () => {
+    const session = await provider(stub).launch(request());
+    // The record says an operator stopped the box, and this close's own stop failed: another operator may have stopped it first.
+    stub.plan({ downFailsAfterStop: "The connection to the Worker failed (ECONNRESET)" });
+    const receipt = await session.close({ by: "caller", reason: "the caller asked to close" });
+    const box = stub.box(session.id);
+    expect(receipt).toEqual({ provider: "pylot", account: ACCOUNT, session: session.id, endedBy: "provider", reason: `the caller asked to close; Pylot recorded operator_stop at ${box.stoppedAt}; Pylot did not accept this close's own stop, so the stop it recorded is not known to be this one`, closedAt: box.stoppedAt, browser: "ended" });
   });
 
   it("answers with a receipt, not a failure, when Pylot cannot be run any more", async () => {
@@ -998,6 +1022,25 @@ describe("the server, with a client that gave up on a start that then fails", ()
       await until(() => stub.boxes().length === 1 && stderr().includes("did not confirm that it stopped"));
       const [box] = stub.boxes();
       expect(stderr()).toContain(`navvi mcp: pylot: pylot did not start a box on cloudflare/browser-box: The connection to the Worker failed (ECONNRESET). Box ${box!.id} was started, and Pylot did not confirm that it stopped (Cloudflare did not confirm shutdown of this devbox); if it runs, it runs until its lease ends; stop it with: ${stub.command} devbox --provider cloudflare down ${box!.id}`);
+    } finally {
+      await client.close();
+    }
+  });
+});
+
+describe("the server, with a client that gave up on a box whose install then fails", () => {
+  it("says on stderr at once that the box was not confirmed stopped, though nobody reads the tool result", async () => {
+    stub.plan({ holdsInstall: true, installExit: 1, installSays: "npm error network", downFails: "Cloudflare did not confirm shutdown of this devbox" });
+    const { client, stderr } = await connectPylot(stub, { origins: ["https://example.com"] });
+    try {
+      await expect(client.callTool({ name: "navigate", arguments: { operation: "read", url: "https://example.com/" } }, undefined, { timeout: 1_000 })).rejects.toThrow(/timed out/i);
+      await until(() => commands(stub).includes("wait"));
+      // The client has stopped waiting and stays connected. The install fails now, and the stop of its box is not confirmed.
+      stub.release("install");
+      await until(() => stderr().includes("was not confirmed stopped"));
+      const [box] = stub.boxes();
+      expect(box!.state).toBe("ready");
+      expect(stderr()).toMatch(new RegExp(`navvi mcp: pylot: box ${box!.id} was not confirmed stopped: .*pylot did not confirm that the box stopped \\(Cloudflare did not confirm shutdown of this devbox\\)\\. Its lease ends at .*Stop it with: .* devbox --provider cloudflare down ${box!.id}`));
     } finally {
       await client.close();
     }

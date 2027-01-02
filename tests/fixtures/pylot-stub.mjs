@@ -44,7 +44,11 @@ const plan = read(join(state, "plan.json"), {});
 const boxFile = (id) => join(state, "boxes", `${id}.json`);
 /** Waits until the test lets go: it creates the file `release-<name>` in the state directory. */
 const held = async (name) => {
-  while (!existsSync(join(state, `release-${name}`))) await new Promise((tick) => setTimeout(tick, 25));
+  while (!existsSync(join(state, `release-${name}`))) {
+    // A test that ended without letting go removed the state directory: nothing is left to wait for.
+    if (!existsSync(state)) process.exit(1);
+    await new Promise((tick) => setTimeout(tick, 25));
+  }
 };
 /** Written whole or not at all: a test reads these records while the stand-in runs. */
 const save = (box) => {

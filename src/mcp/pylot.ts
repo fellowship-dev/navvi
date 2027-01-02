@@ -239,7 +239,17 @@ class PylotSession implements HostedSession {
   }
 
   close(cause: CloseCause): Promise<CloseReceipt> {
-    return (this.receipt ??= this.end(cause));
+    return (this.receipt ??= this.end(cause).then((receipt) => {
+      // Nobody may read this receipt: a stop that was not confirmed is said where the operator reads, when it is known.
+      if (receipt.browser !== "ended") {
+        try {
+          this.request.log(`${PYLOT}: box ${this.id} was not confirmed stopped: ${receipt.reason}`);
+        } catch {
+          // The receipt still says it.
+        }
+      }
+      return receipt;
+    }));
   }
 
   private leaseEnd(): string {
@@ -323,18 +333,24 @@ class PylotSession implements HostedSession {
     // Ready is the navvi in the box answering a tool listing. A box that is up has not answered anything.
     const deadline = Date.now() + waits.readyMs;
     let last = "it did not answer";
+    // A box whose lease is over answers nothing that can be used: the wait for its navvi ends with the lease.
+    const leaseOver = (): Error => new Error(`the box's lease ended at ${this.leaseEnd()}, before the navvi in it answered a tool listing`);
     for (;;) {
       if (this.closed) throw new Error("the session was closed while its box was starting");
+      const left = box.expiresAt - this.now();
+      if (left <= 0) throw leaseOver();
+      const within = Math.min(15_000, left);
       try {
-        await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "navvi-relay", version: "1" } }, 15_000);
-        await rpc("notifications/initialized", {}, 15_000, true);
-        const listing = (await rpc("tools/list", {}, 15_000)) as { tools?: Array<{ name?: string }> };
+        await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "navvi-relay", version: "1" } }, within);
+        await rpc("notifications/initialized", {}, within, true);
+        const listing = (await rpc("tools/list", {}, within)) as { tools?: Array<{ name?: string }> };
         const names = (listing.tools ?? []).map((tool) => tool.name);
         if (names.length !== 1 || names[0] !== "navigate") throw new ProviderError(`the navvi in the box lists ${names.join(", ") || "no tool"}, and this server has navigate alone`);
         break;
       } catch (error) {
         if (error instanceof ProviderError) throw error;
         if (this.closed) throw new Error("the session was closed while its box was starting");
+        if (box.expiresAt - this.now() <= 0) throw leaseOver();
         last = message(error);
         if (Date.now() >= deadline) {
           const turns = await this.cli(["turns", id], waits.controlMs).catch(() => undefined);
@@ -350,8 +366,9 @@ class PylotSession implements HostedSession {
         await new Promise((tick) => setTimeout(tick, 1_000));
       }
     }
-    // A close that came while the listing was on its way is not followed by "ready".
+    // A close that came while the listing was on its way is not followed by "ready", and neither is the end of the lease.
     if (this.closed) throw new Error("the session was closed while its box was starting");
+    if (box.expiresAt - this.now() <= 0) throw leaseOver();
     request.log(`${PYLOT}: box ${id} is ready, ${Math.round((Date.now() - box.askedAt) / 1000)} s after it was asked for; its lease ends at ${this.leaseEnd()}`);
 
     return {
@@ -446,10 +463,12 @@ class PylotSession implements HostedSession {
       const stop = await down(this.cli, this.id, this.waits.controlMs);
       const after = await look(this.cli, this.id, this.waits.controlMs);
       if (after.record?.state === "terminated") {
-        // A lease that ran out in the same moment is Pylot's stop, not this one. With no reason recorded, this stop is the cause only if Pylot accepted it.
+        // A lease that ran out in the same moment is Pylot's stop, not this one. An operator's stop is this one only if Pylot accepted
+        // this stop: the record does not say which operator stopped the box.
         const why = after.record.endReason;
-        const own = why === "operator_stop" || (why === undefined && stop.code === 0);
-        return { ...facts, endedBy: own ? cause.by : "provider", reason: `${cause.reason}; ${recorded(after.record)}`, closedAt: after.record.stoppedAt ?? observed(), browser: "ended" };
+        const own = stop.code === 0 && (why === undefined || why === "operator_stop");
+        const other = stop.code !== 0 && why === "operator_stop" ? "; Pylot did not accept this close's own stop, so the stop it recorded is not known to be this one" : "";
+        return { ...facts, endedBy: own ? cause.by : "provider", reason: `${cause.reason}; ${recorded(after.record)}${other}`, closedAt: after.record.stoppedAt ?? observed(), browser: "ended" };
       }
       return unconfirmed(cause.by, stop.code !== 0 ? firstLine(stop) : after.record === undefined ? `its record could not be read: ${after.why ?? "no reason given"}` : `its state is ${plain(after.record.state ?? "not given")}`);
     } catch (error) {
