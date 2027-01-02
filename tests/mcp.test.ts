@@ -195,8 +195,12 @@ function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
       return send(200, html("Sent on twice", "<h1>Sent on twice</h1><p>This page sends the tab to a page that sends it on again.</p>").replace("<head>", `<head><meta http-equiv="refresh" content="0; url=${req.url === "/sub-twice" ? "/second" : "/second-broken"}">`));
     case "/second":
     case "/second-broken":
+      // Its last script arrives two seconds later, so the read is already waiting for this page when it sends the tab on.
       return send(200, html("Second", `<h1>Second</h1><p>This page sends the tab on once it has loaded.</p>
-        <script>addEventListener("load", () => setTimeout(() => { location.href = "${req.url === "/second" ? "/tides" : "/broken"}"; }, 100));</script>`));
+        <script>addEventListener("load", () => setTimeout(() => { location.href = "${req.url === "/second" ? "/tides" : "/broken"}"; }, 100));</script><script src="/wait.js"></script>`));
+    case "/wait.js":
+      setTimeout(() => void (res.destroyed || send(200, "", { "content-type": "text/javascript" })), 2_000).unref();
+      return;
     case "/worker":
       // The picture is answered only when the worker has run, so the page has not loaded before the worker's requests were made.
       return send(200, html("Worker", `<h1>Worker</h1><p>This page installs a service worker.</p><img src="/after-worker" alt="">

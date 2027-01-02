@@ -260,8 +260,9 @@ anyway after three seconds. What a page asks for as it loads, or right after,
 is then part of the result. When a page sends the tab to another page, Camoufox
 reads that page once it has loaded too, and says `blocked` when it has not
 loaded ten seconds after the read began to wait for it; Chromium reads what the tab shows after the quiet
-half second, and the result is `partial` because that page's status is not
-known.
+half second. When that is the page the tab was sent to, the result is `partial`
+because that page's status is not known; when that page is slow to come, the
+tab may still show the page that sent it, and the result is about that page.
 
 **The outcome.** Every result carries `outcome` and `source`, the address it is about:
 
