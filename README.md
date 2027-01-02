@@ -210,11 +210,19 @@ with no key (`--decider agent`, over stdio or with `--agent-mode file` and
 `navvi mcp` is an MCP server over stdio for an agent that needs to read web
 pages. It has one tool, and it reaches only the origins you start it with.
 
+`navvi mcp` is not on npm yet: it needs the next release, 3.1.0. To try it now,
+run it from a checkout of `main`, with Node 22+:
+
 ```bash
-npm install -g navvi
+git clone https://github.com/fellowship-dev/navvi.git && cd navvi
+NAVVI_SKIP_BROWSER_DOWNLOAD=1 npm ci && npm run build
 npx camoufox-js@0.12.0 fetch
-navvi mcp --provider local-process --allow-origin https://example.com
+node dist/bin/cli.js mcp --provider local-process --allow-origin https://example.com
 ```
+
+Once 3.1.0 is on npm, `npm install -g navvi` replaces the checkout and the build,
+and `navvi` replaces `node dist/bin/cli.js` here and
+`node /absolute/path/to/navvi/dist/bin/cli.js` below.
 
 In an MCP client's configuration:
 
@@ -222,23 +230,26 @@ In an MCP client's configuration:
 {
   "mcpServers": {
     "navvi": {
-      "command": "navvi",
-      "args": ["mcp", "--provider", "local-process", "--allow-origin", "https://example.com", "--allow-origin", "https://docs.example.com"]
+      "command": "node",
+      "args": ["/absolute/path/to/navvi/dist/bin/cli.js", "mcp", "--provider", "local-process", "--allow-origin", "https://example.com", "--allow-origin", "https://docs.example.com"]
     }
   }
 }
 ```
 
+Replace `/absolute/path/to/navvi` with your checkout's absolute path. If the
+client cannot find `node`, set `command` to the absolute path that
+`command -v node` prints in your shell.
+
 For Chromium, run `npx playwright@1.60.0 install chromium` in place of the Camoufox
-download above and add `"--browser", "chromium"` to `args`. If your site is already running at `http://127.0.0.1:3000`, use these `args`:
+download above and add `"--browser", "chromium"` to `args`. To read a site
+running at `http://127.0.0.1:3000` with Chromium, replace `args` with:
 
 ```json
-"args": ["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", "http://127.0.0.1:3000", "--allow-private-host", "127.0.0.1"]
+["/absolute/path/to/navvi/dist/bin/cli.js", "mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", "http://127.0.0.1:3000", "--allow-private-host", "127.0.0.1"]
 ```
 
-If the client cannot find `navvi`, give `command` the full path that
-`command -v navvi` prints in your shell. The client's `PATH` has to include
-`node` as well, because `navvi` is a Node script. A server that started writes one line to
+A server that started writes one line to
 stderr, such as `navvi mcp: camoufox from local-process, granted https://example.com`.
 The browser starts with the first `read`, so that one can take longer than the next.
 
@@ -268,15 +279,17 @@ built in:
 | `local-process` | On this machine: a browser the server starts and ends itself. | The proxy inside this server. |
 | `pylot:cloudflare/<recipe>` | In a box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox tool, started for the session; `close` asks Pylot to stop it and reports whether Pylot confirmed that. | The same proxy, inside a `navvi mcp` that runs in the box beside the browser. This server relays the tool to it. |
 
+From the checkout built above:
+
 ```bash
-navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
+node dist/bin/cli.js mcp --provider pylot:cloudflare/my-browser-recipe --allow-origin https://example.com
 ```
+
+Replace `my-browser-recipe` with the name of your Pylot browser recipe.
 
 `pylot` needs the `pylot` command on this machine and a browser recipe of your
 Pylot Worker that declares a preview port and holds no credentials; the route
-and the recipe are always written out. It is not in a published release yet:
-run it from a checkout, as [docs/providers.md](docs/providers.md#the-pylot-provider)
-shows. The tool, the grant and the outcomes below are the same. What differs:
+and the recipe are always written out. The tool, the grant and the outcomes below are the same. What differs:
 
 - The first `read` that is not refused waits for the box, about four minutes. An MCP client gives
   a tool call a time limit, often 60 seconds: raise it to ten minutes for this
