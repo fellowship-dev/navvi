@@ -31,8 +31,9 @@ One compiler, Jev first.
   else is tried. A recipe that holds credentials is refused. What the local
   server refuses before it asks a browser starts no box. Ready is the navvi
   in the box answering a tool listing, the session ends with the box's lease,
-  and `close` stops the box and returns a receipt written from Pylot's own
-  record of the stop, which says so when that record is incomplete. The first
+  and `close` asks Pylot to stop the box and returns a receipt written from
+  Pylot's own record, which says whether the stop was confirmed and what the
+  record leaves out. The first
   read takes minutes, so the client needs a tool-call time limit to match. It
   needs the `pylot` command; no new dependency. What it does not hold is in
   [docs/providers.md](docs/providers.md#the-pylot-provider).

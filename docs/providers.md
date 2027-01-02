@@ -85,9 +85,10 @@ and leaving it out is itself an answer.
   `pylot` it is the id of the box, so the receipt can be held against
   `pylot devbox status <id>`.
 - A provider that keeps its own record of how a session ended writes the
-  receipt from that record. `pylot` does: `closedAt` is the time Pylot stopped
-  the box, `reason` repeats the reason Pylot recorded, and `endedBy` is
-  `provider` when the box was not stopped by navvi's own stop.
+  receipt from that record. `pylot` does: when Pylot recorded the stop,
+  `closedAt` is the time it recorded (the time navvi looked, when it recorded
+  none or did not confirm the stop), `reason` repeats the reason it recorded,
+  and `endedBy` is `provider` when the box was not stopped by navvi's own stop.
 
 The `navigate` tool returns the receipt as `receipt` in the result of `close`,
 and in a read that is `blocked` because the browser failed or was no longer
@@ -247,16 +248,17 @@ answers a later read from it. Reads after the first take about a second.
 | `launch` | On the first `read` that is not refused: `recipes`, `recipes --secrets <recipe>`, then `up <recipe>` with a label. The box's id is the session's id, and its lease is read from `status`. An `up` that fails, or does not answer in five minutes, returns a failure with the error Pylot gave. Pylot names the id it chose before it asks for the box, so navvi looks that id up: when Pylot has no such box, none was started; a box that was started is stopped and the stop is read back from its record; when neither can be confirmed, the failure names the box and the command that stops it. No other route, recipe or provider is tried, and no browser is started on this machine. |
 | `ready` | The package is copied in with `push` and installed with `npm install --omit=dev`, the browser is downloaded with the command this release pins, and `navvi mcp --provider local-process` is started in the box with the same `--browser`, `--allow-origin` and `--allow-private-host`. The session is ready when that navvi has answered a tool listing with `navigate` and nothing else. Pylot calling the box ready is not that. The wait for it ends with the lease: a box whose lease is over is not called ready. |
 | `read`, `follow` | What `local-process` refuses before it asks its browser is refused here, in the same words, before a box is asked: a `read` with no address, an address that is not http or https, one with a user name or a password (which is not repeated or sent), an origin outside the grant, and a `follow` whose ref is not a link of the page last read. These start no box. Everything else is passed to the navvi in the box, which holds the grant for all the browser does and decides the outcome. Its answer is returned as it is but for the links' refs: each box counts its pages from one, so this server names the links with its own count, and a ref from a box that is gone is never a link of the next one. |
-| `expiry` | A lease and no idle end. The lease is fixed when the box starts; it is checked before every call, a call is never sent to a box whose lease is over, and a call that is on its way is given up when the lease ends. The steps of a start are held to it as well: none waits past the end of the lease. |
+| `expiry` | A lease and no idle end. The lease is fixed when the box starts; it is checked before every call, a call is never sent to a box whose lease is over, and a call that is on its way is given up when the lease ends. The steps of a start that come after the lease has been read are held to it as well: none of them waits past the end of the lease. The lease is read with `status` right after `up`, and that one look has its own limit of a minute. |
 | `close` | `status`, `down`, `status`. The receipt is written from Pylot's record: `browser` is `ended` only when the record says `terminated`, `closedAt` is its `stoppedAt`, and `reason` repeats its `endReason`. What the record leaves out the receipt does not supply: a missing reason or time is named as missing, and when the time is missing `closedAt` is the time navvi read the record, which `reason` says. For a box Pylot records as terminated, `endedBy` is the caller or navvi only when Pylot confirmed this close's own stop: the record does not say which operator stopped a box, so a box it says an operator stopped, when this stop was not confirmed, is reported as ended by the provider, and `reason` says that the recorded stop is not known to be this one. When the box's fate is `unknown`, `endedBy` says who ended the navvi session, not who stopped the box. When Pylot does not confirm the stop, or is still stopping the box, `browser` is `unknown` and the reason gives the time the lease ends and the command that stops the box. A close always answers with a receipt, also when the `pylot` command can no longer be run. |
-| the server stopping | When the client closes the stream or the process is told to stop, the session is closed as above. A box that is still starting is waited for and stopped, and no step of its start runs after that. A close that is already under way is waited for. Nobody reads a tool result by then, so stderr says what a caller would have been told: a session that was not confirmed ended, and a start that failed, with what became of its box. A stop that Pylot did not confirm is also said on stderr when it happens, whether or not a caller is waiting for the receipt: the box, why the stop is not confirmed, when its lease ends and the command that stops it. |
+| the server stopping | When the client closes the stream or the process is told to stop, the session is closed as above. A box that is still starting is waited for and asked to stop, with the same receipt, and no step of its start runs after that. A close that is already under way is waited for. Nobody reads a tool result by then, so stderr says what a caller would have been told: a session that was not confirmed ended, and a start that failed, with what became of its box. A stop that Pylot did not confirm is also said on stderr when it happens, whether or not a caller is waiting for the receipt: the box, why the stop is not confirmed, when its lease ends and the command that stops it. |
 
 **A box that ends by itself.** When the lease runs out, the container exits or
 the way into the box is lost, the read is `blocked` and carries the receipt,
 and the next read starts a new box. The receipt says `endedBy: provider` with
 Pylot's reason (`lease_expired`, `container_exited`) when Pylot's record shows
 the box had ended already. When the box was still running and only could not
-be reached, navvi stops it, and the receipt says `endedBy: navvi`.
+be reached, navvi asks Pylot to stop it, and the receipt says `endedBy: navvi`
+and, as for any close, whether Pylot confirmed the stop.
 
 A read that is `blocked` because the browser in the box failed carries the
 receipt of that browser's session, with `provider: local-process`: the navvi

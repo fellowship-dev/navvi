@@ -247,7 +247,7 @@ built in:
 | `--provider` | Where the browser runs | What holds the grant |
 |---|---|---|
 | `local-process` | On this machine: a browser the server starts and ends itself. | The proxy inside this server. |
-| `pylot:cloudflare/<recipe>` | In a box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox tool, started for the session and stopped at `close`. | The same proxy, inside a `navvi mcp` that runs in the box beside the browser. This server relays the tool to it. |
+| `pylot:cloudflare/<recipe>` | In a box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox tool, started for the session; `close` asks Pylot to stop it and reports whether Pylot confirmed that. | The same proxy, inside a `navvi mcp` that runs in the box beside the browser. This server relays the tool to it. |
 
 ```bash
 navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
@@ -263,8 +263,9 @@ shows. The tool, the grant and the outcomes below are the same. What differs:
   a tool call a time limit, often 60 seconds: raise it to ten minutes for this
   provider. A client that gives up early gets its own timeout; the server goes
   on starting the same box and answers a later read from it.
-- The session ends when the box's lease does, and a `close` receipt is written
-  from Pylot's own record of the stop.
+- The session ends when the box's lease does. A `close` asks Pylot to stop
+  the box, and its receipt is written from Pylot's own record: `browser` is
+  `ended` only when that record confirms the stop, and `unknown` otherwise.
 - The grant holds the browser in the box, not the box: anything else in it has
   open outbound access.
 
