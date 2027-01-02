@@ -2,7 +2,7 @@ import type { Page, Request, Response } from "playwright";
 import { launch, type LaunchedBrowser } from "../browser/launch.js";
 import { missingBrowserMessage, type BrowserPins } from "../browser/relaunch.js";
 import type { BrowserName } from "../input/schema.js";
-import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
+import { DriverError, whyMissing, type BrowserFate, type DriverOptions, type MissingPart, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
 import { parsePageContent, READ_PAGE, withoutFragment, withRobotsHeader, type PageContent } from "./page.js";
@@ -113,9 +113,13 @@ export interface DrivenTab {
 export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): PageDriver {
   const { browser, close, socketNote } = tab;
   const requests: string[] = [];
+  /** The same requests in the same order, each with what became of it so far. */
+  const parts = new Map<Request, { status?: number; error?: string }>();
   /** The last address the tab was sent to that it has not shown yet. */
   let awaited: Request | undefined;
   let lastDocument: string | undefined;
+  /** The request that opened the page this read asked for, in the current attempt. */
+  let openedBy: Request | undefined;
   /** The documents the tab itself was sent to during the current attempt, redirects included. */
   const documents: string[] = [];
   /** The request with which the page sent the tab on, after the one that opened it: a refresh, a script, a form. */
@@ -182,10 +186,20 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       if (line.startsWith(socketNote)) requests.push(line.slice(socketNote.length));
     });
   }
+  page.on("response", (response) => {
+    const part = parts.get(response.request());
+    if (part !== undefined) part.status = response.status();
+  });
+  page.on("requestfailed", (request) => {
+    const part = parts.get(request);
+    if (part !== undefined) part.error = request.failure()?.errorText || "failed";
+  });
   page.on("request", (request) => {
     requests.push(request.url());
+    parts.set(request, {});
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
       awaited = request;
+      if (documents.length === 0) openedBy = request;
       // A redirect continues the navigation before it; anything else after the first document is a new one.
       if (documents.length > 0 && request.redirectedFrom() === null) {
         sentOn = request;
@@ -214,6 +228,16 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     awaited = undefined;
   }
 
+  /** What the page that is read asked for and did not get. What the page before it asked for ended with that page. */
+  function missing(): MissingPart[] {
+    const asked = [...parts.entries()];
+    const from = asked.findIndex(([request]) => request === (sentOn ?? openedBy));
+    return asked.slice(Math.max(from, 0)).flatMap(([request, seen]) => {
+      const why = request.isNavigationRequest() && request.frame() === page.mainFrame() ? undefined : whyMissing({ type: request.resourceType(), ...seen });
+      return why === undefined ? [] : [{ url: request.url(), why }];
+    });
+  }
+
   /** The tab or its browser is no longer there: a crash, a kill, or a provider that ended the session. */
   const lost = (): boolean => page.isClosed() || page.context().browser()?.isConnected() === false;
 
@@ -231,9 +255,11 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     await tabSettled();
     // Cleared once for the read, not for each attempt: what an interrupted attempt asked for stays in the result.
     requests.length = 0;
+    parts.clear();
     lastDocument = undefined;
     const opened = await openWithRetry(async () => {
       documents.length = 0;
+      openedBy = undefined;
       sentOn = undefined;
       sentOnLast = undefined;
       const left = new Promise<null>((done) => (onSentOn = () => done(null)));
@@ -246,6 +272,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
     const failed = (failure: string): PageCapture => ({ url: lastDocument ?? url, status: null, failure, title: "", text: "", links: [], requests: [...requests] });
     if (opened.failure !== undefined) return failed(opened.failure);
     let content: PageContent | undefined;
+    let missingAtText: MissingPart[] = [];
     let failure = "";
     /** What the address the page sent the tab to answered with; null when the page sent it nowhere, or no answer came. */
     let sentOnAnswer: Opened["response"] = null;
@@ -294,6 +321,8 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       const taking = sentOn;
       let timer: NodeJS.Timeout | undefined;
       try {
+        // This is the instant the text is taken at: the text is asked for in the same turn.
+        missingAtText = missing();
         // One evaluation gives the address, the title, the text and the links, so they are of one document.
         const answer = page.evaluate(READ_PAGE);
         answer.catch(() => undefined);
@@ -331,6 +360,7 @@ export function drivePage(page: Page, options: DriverOptions, tab: DrivenTab): P
       // The header is that response's too, so it is known when the status is.
       ...withRobotsHeader(content.page, answered ? response.robots : null),
       requests: [...requests],
+      missing: missingAtText,
     };
   }
 

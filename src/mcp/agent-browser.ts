@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromiumExecutablePath } from "../browser/launch.js";
 import { browserNotDownloadedMessage, type BrowserPins } from "../browser/relaunch.js";
-import { DriverError, type BrowserFate, type DriverOptions, type PageCapture, type PageDriver } from "./driver.js";
+import { DriverError, whyMissing, type BrowserFate, type DriverOptions, type MissingPart, type PageCapture, type PageDriver } from "./driver.js";
 import { CANARY_TITLE, CANARY_URL } from "./gateway.js";
 import { originOf } from "./grant.js";
 import { parsePageContent, READ_PAGE, withoutFragment, withRobotsHeader } from "./page.js";
@@ -170,6 +170,28 @@ export function robotsHeaderIn(headers: unknown): string | undefined | null {
   return (found === undefined ? "" : text(found[1])) || (clipped ? null : undefined);
 }
 
+/**
+ * The requests in agent-browser's list that brought nothing (`whyMissing`). `asked` is the address the read opened and
+ * `shown` the one that was read. What is listed before the document was asked for is of the page before; the document
+ * that was read is not a part of itself, and when its answer is not known the status says so.
+ */
+export function missingIn(requests: Array<Record<string, unknown>>, asked: string, shown: string): MissingPart[] {
+  const isDocument = (request: Record<string, unknown>, url: string) => request.resourceType === "Document" && withoutFragment(text(request.url)) === withoutFragment(url);
+  const from = requests.findIndex((request) => isDocument(request, asked));
+  return requests.slice(Math.max(from, 0)).flatMap((request) => {
+    if (isDocument(request, shown)) return [];
+    const why = whyMissing({ type: text(request.resourceType), status: typeof request.status === "number" ? request.status : undefined, error: text(request.error) || undefined });
+    return why === undefined ? [] : [{ url: text(request.url), why }];
+  });
+}
+
+const NETWORK_REQUESTS = ["network", "requests"];
+
+function listed(answer: unknown): Array<Record<string, unknown>> {
+  const { requests } = record(answer);
+  return Array.isArray(requests) ? requests.map(record) : [];
+}
+
 export async function startAgentBrowser(options: DriverOptions, pins: BrowserPins): Promise<PageDriver> {
   const executable = chromiumExecutablePath();
   if (!executable || !existsSync(executable)) throw new DriverError(browserNotDownloadedMessage("chromium", pins), "never started");
@@ -199,9 +221,12 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     ...(options.headed ? ["--headed"] : []),
   ];
 
-  function run(command: string[]): Promise<Reply | Reply[]> {
+  function run(command: string[], input?: string): Promise<Reply | Reply[]> {
     return new Promise((done, failed) => {
-      const child = spawn(process.execPath, [cli, ...settings, ...command], { cwd: home, env, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(process.execPath, [cli, ...settings, ...command], { cwd: home, env, stdio: ["pipe", "pipe", "pipe"] });
+      // A child that ended without reading it has said why, or gives no answer.
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(input);
       let stdout = "";
       let stderr = "";
       child.stdout.on("data", (chunk) => (stdout += chunk));
@@ -228,6 +253,13 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     return reply;
   }
 
+  /** Several commands, each sent as soon as the one before is answered, by one process: what each answered, in order. */
+  async function inOneGo(commands: string[][]): Promise<unknown[]> {
+    const replies = await run(["batch"], JSON.stringify(commands));
+    if (!Array.isArray(replies)) throw new DriverError(`agent-browser batch gave no list: ${replies.error ?? "no reason given"}`);
+    return replies.map((reply) => record(reply).result);
+  }
+
   async function close(): Promise<BrowserFate> {
     const reply = await one(["close"]).catch(() => undefined);
     await rm(home, { recursive: true, force: true, maxRetries: 3 }).catch(() => undefined);
@@ -247,8 +279,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
 
   /** The requests agent-browser recorded since they were last cleared. */
   async function recorded(): Promise<Array<Record<string, unknown>>> {
-    const asked = record((await one(["network", "requests"])).data).requests;
-    return Array.isArray(asked) ? asked.map(record) : [];
+    return listed((await one(NETWORK_REQUESTS)).data);
   }
 
   /**
@@ -292,8 +323,12 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
     }
     // What the page starts as it loads (a script's request, a refresh to another address) has been asked for before the text is taken.
     await options.quiet();
+    // The list of requests is the instant the text is taken at: the text is asked for as soon as the list is there.
+    const [atText, taken] = await inOneGo([NETWORK_REQUESTS, ["eval", READ_PAGE]]);
+    // Without the list nothing is known of the page's parts, and nothing may pass for "all came".
+    if (!Array.isArray(record(atText).requests)) throw new DriverError("agent-browser did not list the page's requests");
     // One evaluation gives the address, the title, the text and the links, so they are of one document.
-    const content = parsePageContent(record((await one(["eval", READ_PAGE])).data).result);
+    const content = parsePageContent(record(taken).result);
     // Asked for after the text was taken, so the list covers the whole read.
     const requests = await recorded();
     const shown = originOf(content.url) !== null ? content.url : text(record((await one(["get", "url"])).data).url);
@@ -332,6 +367,7 @@ export async function startAgentBrowser(options: DriverOptions, pins: BrowserPin
       linksCut: content.linksCut,
       ...withRobotsHeader(content.page, robotsHeaderIn(document?.responseHeaders)),
       requests: await asked(requests),
+      missing: missingIn(listed(atText), url, shown),
     };
   }
 

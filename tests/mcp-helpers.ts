@@ -71,12 +71,63 @@ export async function deadOrigin(): Promise<string> {
  * pages point at it. `afterWorker` holds the answers kept back until the worker of `/worker` or `/shared-worker` has run.
  */
 export function madeUpPages(outsider: () => Site, afterWorker: Array<() => void> = []): http.RequestListener {
+  /** The answers of `/part/held`, kept until `/part/release` is asked for. */
+  const held: Array<() => void> = [];
   return function pages(req: http.IncomingMessage, res: http.ServerResponse): void {
     const out = outsider().origin;
     const send = (status: number, body: string, headers: Record<string, string> = {}): void => {
       res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", ...headers }).end(body);
     };
+    const asked = new URL(req.url ?? "/", "http://any.invalid");
+    // Pages whose own document is whole and that ask for one thing more: `to`, as a script, or as data a script writes into the page.
+    if (asked.pathname === "/part") {
+      const to = JSON.stringify(asked.searchParams.get("to"));
+      /** Runs `does` while navvi's own script takes the text: the script asks the body for it. */
+      const whileRead = (does: string) => `Object.defineProperty(document.body, "innerText", { get() { ${does}; return "The ferry leaves at seven."; } });`;
+      const ask: Record<string, string> = {
+        script: `<script src=${to}></script>`,
+        data: `<script>fetch(${to}).then((res) => res.text()).then((words) => document.body.append(words)).catch(() => {});</script>`,
+        beacon: `<script>navigator.sendBeacon(${to}, "seen");</script>`,
+        // Given up by the page once the headers have come, before the end.
+        "given-up": `<script>const stop = new AbortController(); fetch(${to}, { signal: stop.signal }).then(() => stop.abort()).catch(() => {});</script>`,
+        "sent-while-read": `<script>${whileRead(`fetch(${to}).catch(() => {})`)}</script>`,
+        // The answer comes while the text is taken: the server holds it until the page's last request, and that one waits for its end.
+        "answered-while-read": `<script>fetch(${to}).catch(() => {}); ${whileRead('const last = new XMLHttpRequest(); last.open("GET", "/part/release", false); last.send()')}</script>`,
+      };
+      return send(200, html("One more part", `<h1>One more part</h1><p>The ferry leaves at seven.</p>${ask[asked.searchParams.get("as") ?? "data"]}`));
+    }
     switch (req.url) {
+      case "/part/late":
+        // Past the quiet half second after which the page's text is taken.
+        setTimeout(() => void (res.destroyed || send(200, " And at nine.", { "content-type": "text/plain" })), 3_000).unref();
+        return;
+      case "/part/held":
+        held.push(() => send(200, "Held.", { "content-type": "text/plain" }));
+        return;
+      case "/part/release":
+        for (const answer of held.splice(0)) answer();
+        setTimeout(() => void (res.destroyed || send(200, "", { "content-type": "text/plain" })), 300);
+        return;
+      case "/part/endless":
+        res.writeHead(200, { "content-type": "text/plain", "cache-control": "no-store" }).write("The first words");
+        return;
+      case "/part/reset":
+        req.socket.resetAndDestroy();
+        return;
+      case "/part/unavailable":
+        return send(503, "", { "content-type": "text/javascript" });
+      case "/part/words":
+        return send(200, " And at eight.", { "content-type": "text/plain" });
+      case "/part/nothing":
+        res.writeHead(204).end();
+        return;
+      case "/part/events":
+        // A stream that stays open: it has answered, and has no end to wait for.
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" }).write("data: one\n\n");
+        return;
+      case "/healthy":
+        return send(200, html("Healthy", `<h1>Healthy</h1><p>Every part of this page was answered.</p><img src="/no-such-picture" alt=""><img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="">
+          <script>fetch("/part/words"); fetch("/part/nothing"); new EventSource("/part/events"); fetch(URL.createObjectURL(new Blob(["x"])));</script>`));
       case "/":
         return send(200, html("Harbour Notes", `<h1>Harbour Notes</h1><p>The ferry leaves at seven.</p><p style="display:none">words nobody can see</p>
           <nav><a href="/tides">Tide table</a> <a href="${out}/elsewhere">Elsewhere</a> <a href="/leaves">Leaves</a> <a href="mailto:keeper@example.com">Write</a></nav>`));

@@ -8,8 +8,8 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import type { Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { defaultBrowser } from "../src/input/schema.js";
-import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
-import { robotsHeaderIn } from "../src/mcp/agent-browser.js";
+import { DriverError, whyMissing, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
+import { missingIn, robotsHeaderIn } from "../src/mcp/agent-browser.js";
 import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_LIMIT_TURNS, QUIET_MS, RESOLVE_TIMEOUT_MS, SOCKETS_PER_TURN, startGateway, type Gateway } from "../src/mcp/gateway.js";
 import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
@@ -724,6 +724,34 @@ describe("the navigator's outcomes", () => {
     expect(await read(navigator, "https://a.example/multiple")).toMatchObject({ outcome: "complete", status: 300 });
   });
 
+  it("calls a page partial when a granted part of it did not come, and names where from and why", async () => {
+    const part = (url: string, why: string) => ({ url, why });
+    const fake = fakeDriver({
+      "https://a.example/one": { missing: [part("https://a.example/app.js", "failed")] },
+      // Each origin is named once, and of two server errors the first is given; a part from outside the grant is said to be refused, and not again.
+      "https://a.example/more": {
+        requests: ["https://a.example/more", "https://cdn.example/app.js"],
+        missing: [part("https://a.example/1", "had not answered"), part("https://a.example/2", "had not answered"), part("https://a.example/3", "answered with status 503"), part("https://a.example/4", "answered with status 500"), part("https://b.example/5", "failed"), part("https://cdn.example/app.js", "failed")],
+      },
+      "https://a.example/none": { missing: [] },
+      // No address of a site: nothing was asked of one.
+      "https://a.example/inside": { missing: [part("blob:https://a.example/5f0c", "failed"), part("data:image/gif;base64,AAAA", "failed")] },
+      "https://a.example/broken": { status: 500, missing: [part("https://a.example/app.js", "failed")] },
+    });
+    const navigator = new Navigator({ grant: parseGrant(["https://a.example", "https://b.example"]), start: async () => fakeSession(fake.driver) });
+    const one = await read(navigator, "https://a.example/one");
+    expect(one).toMatchObject({ outcome: "partial", status: 200, text: "some text", reason: "the page asked for parts that did not come: https://a.example failed" });
+    expect(one.refused).toBeUndefined();
+    expect(await read(navigator, "https://a.example/more")).toMatchObject({
+      outcome: "partial",
+      refused: ["https://cdn.example"],
+      reason: "the page asked for an origin outside the grant, which was refused; the page asked for parts that did not come: https://a.example had not answered and answered with status 503, https://b.example failed",
+    });
+    expect(await read(navigator, "https://a.example/none")).toMatchObject({ outcome: "complete" });
+    expect(await read(navigator, "https://a.example/inside")).toMatchObject({ outcome: "complete" });
+    expect(await read(navigator, "https://a.example/broken")).toMatchObject({ outcome: "blocked", reason: "the page answered with status 500" });
+  });
+
   it("calls a page blocked when it failed, and denied when a redirect left the grant", async () => {
     const { navigator, closed } = make({
       "https://a.example/500": { status: 500, text: "Internal error page with plenty of text" },
@@ -767,6 +795,48 @@ describe("the navigator's outcomes", () => {
     expect(await navigator.navigate({ operation: "follow" })).toMatchObject({ outcome: "denied" });
     expect(await navigator.navigate({ operation: "read" })).toMatchObject({ outcome: "denied" });
     expect(asked).toEqual(["https://a.example/", "https://a.example/in"]);
+  });
+});
+
+// ------------------------------------------------- the parts of a page
+
+describe("the rule for a part that did not come", () => {
+  it.each([
+    ["was answered", { type: "script", status: 200 }, undefined],
+    ["was not found, which is an answer", { type: "image", status: 404 }, undefined],
+    ["was sent elsewhere", { type: "fetch", status: 302 }, undefined],
+    ["has no answer yet", { type: "fetch" }, "had not answered"],
+    ["was given up before any answer", { type: "fetch", error: "net::ERR_ABORTED (canceled)" }, "had not answered"],
+    ["was given up after its headers came", { type: "Fetch", status: 200, error: "net::ERR_ABORTED (canceled)" }, "failed"],
+    ["the same, as Camoufox says it", { type: "xhr", status: 200, error: "NS_BINDING_ABORTED" }, "failed"],
+    ["is a video nobody plays", { type: "Media", status: 206, error: "net::ERR_ABORTED (canceled)" }, undefined],
+    ["is a stream the page closed", { type: "eventsource", status: 200, error: "NS_BINDING_ABORTED" }, undefined],
+    ["has an answer without a body, which Chromium calls given up", { type: "Fetch", status: 204, error: "net::ERR_ABORTED (canceled)" }, undefined],
+    ["is a beacon, whose answer nobody reads", { type: "Ping", status: 200, error: "net::ERR_ABORTED (canceled)" }, undefined],
+    ["failed", { type: "script", error: "net::ERR_EMPTY_RESPONSE" }, "failed"],
+    ["broke off after its headers came", { type: "image", status: 200, error: "net::ERR_CONTENT_LENGTH_MISMATCH" }, "failed"],
+    ["is a picture that came and is none", { type: "image", status: 200, error: "NS_ERROR_DOM_NETWORK_ERR" }, undefined],
+    ["was not found, and Camoufox could not use that", { type: "script", status: 404, error: "NS_ERROR_DOM_NETWORK_ERR" }, undefined],
+    ["came and could not be used", { type: "fetch", status: 200, error: "NS_ERROR_DOM_NETWORK_ERR" }, "failed"],
+    ["was never reached, in the same words", { type: "image", error: "NS_ERROR_DOM_NETWORK_ERR" }, "failed"],
+    ["was answered with a server error, by the site or by the gateway for it", { type: "script", status: 502, error: "NS_ERROR_DOM_NETWORK_ERR" }, "answered with status 502"],
+  ])("%s", (_what, request, why) => {
+    expect(whyMissing(request)).toBe(why);
+  });
+
+  it("is asked of agent-browser's list from the page's document on, and not of that document", () => {
+    const list = [
+      { url: "https://a.example/left-over", resourceType: "Fetch" },
+      { url: "https://a.example/page", resourceType: "Document", status: 302 },
+      { url: "https://a.example/landed", resourceType: "Document" },
+      { url: "https://a.example/app.js", resourceType: "Script", error: "net::ERR_EMPTY_RESPONSE" },
+      { url: "https://a.example/frame", resourceType: "Document" },
+      { url: "https://a.example/fine.css", resourceType: "Stylesheet", status: 200 },
+    ];
+    expect(missingIn(list, "https://a.example/page#top", "https://a.example/landed")).toEqual([
+      { url: "https://a.example/app.js", why: "failed" },
+      { url: "https://a.example/frame", why: "had not answered" },
+    ]);
   });
 });
 
@@ -909,9 +979,10 @@ describe("opening a page in Camoufox", () => {
 interface ScriptedRequest {
   url(): string;
   isNavigationRequest(): boolean;
+  resourceType(): string;
   frame(): object;
   redirectedFrom(): null;
-  failure(): null;
+  failure(): { errorText: string } | null;
   response(): Promise<ScriptedResponse>;
 }
 interface ScriptedResponse {
@@ -945,7 +1016,7 @@ function scriptedTab() {
   let wanted: () => void = () => undefined;
   const make = (url: string, navigation: boolean): ScriptedRequest => {
     const response: ScriptedResponse = { url: () => url, status: () => 200, headers: () => ({}), request: () => request };
-    const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, frame: () => frame, redirectedFrom: () => null, failure: () => null, response: async () => response };
+    const request: ScriptedRequest = { url: () => url, isNavigationRequest: () => navigation, resourceType: () => "fetch", frame: () => frame, redirectedFrom: () => null, failure: () => null, response: async () => response };
     return request;
   };
   /**
@@ -986,6 +1057,18 @@ function scriptedTab() {
       reports.emit("request", request);
       return request;
     },
+    answers(request: ScriptedRequest, status = 200) {
+      reports.emit("response", { url: request.url, status: () => status, headers: () => ({}), request: () => request });
+    },
+    fails(request: ScriptedRequest, errorText: string) {
+      request.failure = () => ({ errorText });
+      reports.emit("requestfailed", request);
+    },
+    /** What happens while the driver's script takes the text. */
+    whileTaken(happens: () => void) {
+      const evaluate = page.evaluate;
+      page.evaluate = async () => (happens(), evaluate());
+    },
     /** The tab shows the document that answers `request`. */
     async showsDocument(request: ScriptedRequest, title: string) {
       (await this.showsDocumentUnnamed(request, title))();
@@ -1016,9 +1099,69 @@ function scriptedTab() {
   };
 }
 
+const drive = (tab: ReturnType<typeof scriptedTab>) =>
+  drivePage(tab.page, { gatewayUrl: "", quiet: async () => undefined, granted: () => true, loopbackCanaryUrl: "", headed: false }, { browser: "camoufox", close: async () => "ended" });
+
+describe("a part that did not come, in what Playwright reports", () => {
+  /** Reads a page that asks for parts; `ask` says what the tab reports of them before the page has loaded. */
+  async function missingAfter(ask: (tab: ReturnType<typeof scriptedTab>) => void): Promise<PageCapture["missing"]> {
+    const tab = scriptedTab();
+    const driver = drive(tab);
+    const asked = tab.opens();
+    const reading = driver.read("http://a.test/");
+    await asked;
+    const document = tab.asks("http://a.test/");
+    await tab.showsDocument(document, "Parts");
+    ask(tab);
+    tab.loads();
+    await tab.opened(document);
+    const capture = await reading;
+    expect(capture).toMatchObject({ status: 200, title: "Parts" });
+    return capture.missing;
+  }
+
+  it("names what failed, what was answered with a server error and what had not answered, and nothing else", async () => {
+    const missing = await missingAfter((tab) => {
+      const part = (name: string) => tab.asks(`http://a.test/${name}`, false);
+      tab.answers(part("fine"));
+      tab.answers(part("not-found"), 404);
+      const video = part("video");
+      video.resourceType = () => "media";
+      tab.answers(video, 206);
+      tab.fails(video, "NS_BINDING_ABORTED");
+      const empty = part("empty-picture");
+      empty.resourceType = () => "image";
+      tab.answers(empty);
+      tab.fails(empty, "NS_ERROR_DOM_NETWORK_ERR");
+      tab.fails(part("unreached"), "NS_ERROR_DOM_NETWORK_ERR");
+      tab.fails(part("failed"), "NS_ERROR_NET_RESET");
+      const cut = part("cut");
+      tab.answers(cut);
+      tab.fails(cut, "NS_ERROR_NET_PARTIAL_TRANSFER");
+      tab.answers(part("unavailable"), 503);
+      tab.fails(part("given-up"), "net::ERR_ABORTED");
+      part("waiting");
+    });
+    const expected = [["unreached", "failed"], ["failed", "failed"], ["cut", "failed"], ["unavailable", "answered with status 503"], ["given-up", "had not answered"], ["waiting", "had not answered"]].map(([name, why]) => ({ url: `http://a.test/${name}`, why }));
+    expect(missing).toEqual(expected);
+  });
+
+  it("counts what had not answered when the text was asked for, and nothing that was sent or failed after that", async () => {
+    const missing = await missingAfter((tab) => {
+      const late = tab.asks("http://a.test/late", false);
+      const fine = tab.asks("http://a.test/fine", false);
+      tab.answers(fine);
+      tab.whileTaken(() => {
+        tab.answers(late);
+        tab.fails(fine, "NS_ERROR_NET_PARTIAL_TRANSFER");
+        tab.asks("http://a.test/sent-after", false);
+      });
+    });
+    expect(missing).toEqual([{ url: "http://a.test/late", why: "had not answered" }]);
+  });
+});
+
 describe("a page that sends the tab on, when the browser reports the request first", () => {
-  const drive = (tab: ReturnType<typeof scriptedTab>) =>
-    drivePage(tab.page, { gatewayUrl: "", quiet: async () => undefined, granted: () => true, loopbackCanaryUrl: "", headed: false }, { browser: "camoufox", close: async () => "ended" });
 
   // The driver's clock is the test's: its waits pass when the test says so, and no faster or slower on a busy machine.
   beforeEach(() => void vi.useFakeTimers());
@@ -1034,6 +1177,7 @@ describe("a page that sends the tab on, when the browser reports the request fir
     // The order Camoufox gave on a busy machine: the request that takes the tab away, and only then the document
     // and the load of the page that made it.
     const sender = tab.asks("http://a.test/sender");
+    tab.asks("http://a.test/part-of-the-sender", false);
     const next = tab.asks("http://a.test/next");
     await tab.showsDocument(sender, "Sender");
     tab.loads();
@@ -1049,7 +1193,9 @@ describe("a page that sends the tab on, when the browser reports the request fir
     const capture = await reading;
     expect(capture).toMatchObject({ url: "http://a.test/next", status: 200, title: "Next", text: "The text of Next." });
     expect(capture.failure).toBeUndefined();
-    expect(capture.requests).toEqual(["http://a.test/sender", "http://a.test/next", "http://b.test/from-the-last-script"]);
+    expect(capture.requests).toEqual(["http://a.test/sender", "http://a.test/part-of-the-sender", "http://a.test/next", "http://b.test/from-the-last-script"]);
+    // What the sender still waited for ended with it, and is not missing from the page that was read.
+    expect(capture.missing).toEqual([{ url: "http://b.test/from-the-last-script", why: "had not answered" }]);
   });
 
   it("keeps one question open, however often the tab shows something new without a load", async () => {
@@ -1347,6 +1493,55 @@ describe(`navvi mcp, through an MCP client (${provider})`, () => {
     expect(unreachable).toMatchObject({ outcome: "blocked", source: `${dead}/` });
     expect(unreachable.text).toBeUndefined();
   });
+
+  /** A page that asks for `to` and for nothing else, in one of the ways the helper knows. */
+  const part = (to: string, as = "data") => `${site.origin}/part?as=${as}&to=${encodeURIComponent(to)}`;
+
+  it("calls a page partial when a granted part of it failed or had not answered, and says which", async () => {
+    // The same pages when the part comes: its words are in the text.
+    const whole = await read(part("/part/words"));
+    expect(whole, JSON.stringify(whole)).toMatchObject({ outcome: "complete", status: 200 });
+    expect(whole.text).toContain("And at eight.");
+    for (const [to, as, why] of [
+      ["/part/late", "data", `${site.origin} had not answered`],
+      ["/part/late", "beacon", `${site.origin} had not answered`],
+      ["/part/reset", "data", `${site.origin} answered with status 502`],
+      ["/part/reset", "script", `${site.origin} answered with status 502`],
+      ["/part/unavailable", "data", `${site.origin} answered with status 503`],
+      ["/part/unavailable", "script", `${site.origin} answered with status 503`],
+      ["/part/endless", "given-up", `${site.origin} failed`],
+      // Nothing listens there: the gateway cannot connect.
+      [`${dead}/app.js`, "script", `${dead} answered with status 502`],
+    ] as const) {
+      const page = await read(part(to, as));
+      expect(page, `${to} as ${as}`).toMatchObject({ outcome: "partial", status: 200, title: "One more part", reason: `the page asked for parts that did not come: ${why}` });
+      expect(page.text, `${to} as ${as}`).toContain("The ferry leaves at seven.");
+      expect(page.refused, `${to} as ${as}`).toBeUndefined();
+    }
+  }, 120_000);
+
+  // The page's own script takes part in the reading, which Camoufox does not let it; there a tab made for the test forces both orders.
+  it.runIf(driver === "agent-browser")("looks at the page's requests as they stood when its text was taken", async () => {
+    let before = site.seen.length;
+    const sent = await read(part("/part/late", "sent-while-read"));
+    expect(sent, sent.reason).toMatchObject({ outcome: "complete", text: "The ferry leaves at seven." });
+    // It was sent, and is not answered for three seconds.
+    await vi.waitFor(() => expect(site.seen.slice(before)).toContain("GET /part/late"));
+    before = site.seen.length;
+    const answered = await read(part("/part/held", "answered-while-read"));
+    expect(answered).toMatchObject({ outcome: "partial", text: "The ferry leaves at seven.", reason: `the page asked for parts that did not come: ${site.origin} had not answered` });
+    // It was answered before the page gave its text.
+    expect(site.seen.slice(before)).toContain("GET /part/release");
+  }, 60_000);
+
+  it("calls a page complete whose parts were all answered, also with not found, with nothing or with a stream", async () => {
+    const before = site.seen.length;
+    for (let round = 1; round <= REPEATS; round++) {
+      const page = await read(`${site.origin}/healthy`);
+      expect(page, `read ${round}: ${page.reason}`).toMatchObject({ outcome: "complete", title: "Healthy" });
+    }
+    for (const part of ["/no-such-picture", "/part/words", "/part/nothing", "/part/events"]) expect(site.seen.slice(before)).toContain(`GET ${part}`);
+  }, 60_000);
 
   it("holds a service worker to the grant too", async () => {
     const page = await read(`${site.origin}/worker`);

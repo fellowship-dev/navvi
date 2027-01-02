@@ -10,11 +10,13 @@ import type { CloseCause, CloseReceipt, ProviderSession } from "./provider.js";
  *
  * - `complete`: the page loaded with a status below 400, has visible text,
  *   neither its text nor its links were cut, and no request the page or its frames made while it was
- *   read was refused. A worker's requests are held to the grant by the gateway,
+ *   read was refused, failed, was answered with a 5xx or had no answer when the
+ *   text was taken (`whyMissing` is the rule). A worker's requests are held to the grant by the gateway,
  *   but a browser may not report them as the page's, so a refused one may be
- *   missing from `refused`.
+ *   missing from `refused`, and one that failed from `reason`. Nor is a
+ *   WebSocket that failed, or an answer that had begun and was still coming.
  * - `partial`: the page loaded, but the capture is not the whole page: it has
- *   no visible text, some of what it asked for was refused, the text, the
+ *   no visible text, some of what it asked for was refused or did not come, the text, the
  *   links or a link's text were cut at a limit, or the status of the document
  *   is not known. `reason` says which. A list cut in `page` is said there, in
  *   `cut`, and does not make the capture partial, which is about text and links.
@@ -236,10 +238,22 @@ export class Navigator {
       return origin === null || grant.origins.includes(origin) ? [] : [origin];
     }))];
 
+    // A part from outside the grant did not come either; `refused` already says so.
+    // Each origin is named once, like there, with what became of its parts.
+    const missing = new Map<string, string[]>();
+    for (const { url, why } of capture.missing ?? []) {
+      const origin = originOf(url);
+      if (origin === null || !grant.origins.includes(origin)) continue;
+      const said = missing.get(origin) ?? [];
+      // Of several server errors the first is given.
+      if (!said.some((one) => one === why || (one.startsWith("answered") && why.startsWith("answered")))) missing.set(origin, [...said, why]);
+    }
+
     const reasons: string[] = [];
     if (text === "") reasons.push("the page has no visible text");
     if (refused.length > 0) reasons.push(`the page asked for ${refused.length === 1 ? "an origin" : "origins"} outside the grant, which ${refused.length === 1 ? "was" : "were"} refused`);
     if (unreached.length > 0) reasons.push(`the page asked for ${unreached.join(", ")}, which is granted but resolves to a private address or did not resolve within ten seconds, and was refused`);
+    if (missing.size > 0) reasons.push(`the page asked for parts that did not come: ${[...missing].map(([origin, said]) => `${origin} ${said.join(" and ")}`).join(", ")}`);
     if (textCut) reasons.push(`the text was cut at ${LIMITS.textChars} characters`);
     if (linksCut) reasons.push(`the links were cut at ${LIMITS.links}`);
     if (labelsCut > 0) reasons.push(`${labelsCut === 1 ? "a link's text was" : `the text of ${labelsCut} links was`} cut at ${LIMITS.linkTextChars} characters`);
