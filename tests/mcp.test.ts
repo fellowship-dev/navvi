@@ -1,12 +1,9 @@
 import http from "node:http";
 import net from "node:net";
-import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
-import { PassThrough } from "node:stream";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { main } from "../bin/cli.js";
 import { defaultBrowser } from "../src/input/schema.js";
 import { DriverError, type PageCapture, type PageDriver } from "../src/mcp/driver.js";
 import { CANARY_TITLE, CANARY_URL, QUIET_LIMIT_MS, QUIET_MS, RESOLVE_TIMEOUT_MS, startGateway, type Gateway } from "../src/mcp/gateway.js";
@@ -14,6 +11,7 @@ import { GrantError, parseGrant, parseOrigin } from "../src/mcp/grant.js";
 import { LIMITS, Navigator, type NavigateResult } from "../src/mcp/navigator.js";
 import { parsePageContent } from "../src/mcp/page.js";
 import { INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
+import { cli, connectTestRemote, deadOrigin, fakeSession, html, listen, REPO, startRemoteChromium, TEST_REMOTE, type RemoteChromium, type Site } from "./mcp-helpers.js";
 
 /**
  * The MCP server, from the outside: a real MCP client starts `navvi mcp` over
@@ -22,51 +20,10 @@ import { INTERRUPTED_ATTEMPTS, openWithRetry } from "../src/mcp/playwright.js";
  * reaches it, and the count has to stay at zero.
  *
  * The browser is the one `NAVVI_BROWSER` names (Camoufox when it is unset), so
- * the same file proves both drivers.
+ * the same file proves both drivers. With `NAVVI_TEST_PROVIDER=test-remote` the
+ * client tests run once more against a Chromium this file starts by itself and
+ * the server only attaches to: the same pages, the same grant, the same outcomes.
  */
-
-const REPO = resolve(import.meta.dirname, "..");
-const html = (title: string, body: string) => `<!doctype html><html><head><title>${title}</title></head><body>${body}</body></html>`;
-
-interface Site {
-  origin: string;
-  /** `METHOD path` of every request that reached this server. */
-  seen: string[];
-  close(): Promise<void>;
-}
-
-async function listen(handler: http.RequestListener, onUpgrade?: (url: string) => void): Promise<Site> {
-  const seen: string[] = [];
-  const server = http.createServer((req, res) => {
-    seen.push(`${req.method} ${req.url}`);
-    handler(req, res);
-  });
-  server.on("upgrade", (req, socket) => {
-    seen.push(`UPGRADE ${req.url}`);
-    onUpgrade?.(req.url ?? "");
-    socket.destroy();
-  });
-  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
-  const { port } = server.address() as AddressInfo;
-  return {
-    origin: `http://127.0.0.1:${port}`,
-    seen,
-    close: () =>
-      new Promise<void>((done) => {
-        server.closeAllConnections();
-        server.close(() => done());
-      }),
-  };
-}
-
-/** A port nothing listens on. */
-async function deadOrigin(): Promise<string> {
-  const server = net.createServer();
-  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
-  const { port } = server.address() as AddressInfo;
-  await new Promise<void>((done) => server.close(() => done()));
-  return `http://127.0.0.1:${port}`;
-}
 
 let outsider: Site;
 let site: Site;
@@ -392,9 +349,11 @@ describe("the gateway", () => {
         }
         return { url, status: 200, title: "T", text: "some text", links: [], requests };
       },
-      async close() {},
+      async close() {
+        return "ended";
+      },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: guarded.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: guarded.watch });
     const page = await navigator.navigate({ operation: "read", url: `${site.origin}/with-part` });
     expect(page).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
     expect(page.reason).toContain("resolves to a private address");
@@ -428,9 +387,11 @@ describe("the gateway", () => {
         await watched.quiet();
         return { url, status: 200, title: "T", text: "some text", links: [], requests: [...requests] };
       },
-      async close() {},
+      async close() {
+        return "ended";
+      },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: watched.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: watched.watch });
     expect(await navigator.navigate({ operation: "read", url: `${site.origin}/asks-late` })).toMatchObject({ outcome: "partial", refused: [outsider.origin] });
     await late;
     await watched.close();
@@ -520,9 +481,11 @@ describe("a gateway decision that takes time", () => {
         }
         return { url, status: 200, title: "T", text: "some text", links: [], requests: [url] };
       },
-      async close() {},
+      async close() {
+        return "ended";
+      },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: slow.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: slow.watch });
     const first = await navigator.navigate({ operation: "read", url: `${local.origin}/with-part` });
     // The result waited for the decision.
     expect(resolved).toBe(1);
@@ -571,9 +534,10 @@ describe("a name that never resolves", () => {
       },
       async close() {
         closed += 1;
+        return "ended";
       },
     };
-    const navigator = new Navigator({ grant, start: async () => driver, watch: stalled.watch });
+    const navigator = new Navigator({ grant, start: async () => fakeSession(driver), watch: stalled.watch });
     const started = Date.now();
     expect(await navigator.navigate({ operation: "read", url: `${local.origin}/with-part` })).toMatchObject({ outcome: "partial", reason: expect.stringContaining("parts.example") });
     expect((await part)!.status).toBe(502);
@@ -608,6 +572,7 @@ function fakeDriver(captures: Record<string, Partial<PageCapture> | Error>): { d
     },
     async close() {
       closed += 1;
+      return "ended";
     },
   };
   return { driver, asked, closed: () => closed };
@@ -621,7 +586,7 @@ describe("the navigator's outcomes", () => {
   const grant = parseGrant(["https://a.example"]);
   const make = (captures: Record<string, Partial<PageCapture> | Error>) => {
     const fake = fakeDriver(captures);
-    return { ...fake, navigator: new Navigator({ grant, start: async () => fake.driver }) };
+    return { ...fake, navigator: new Navigator({ grant, start: async () => fakeSession(fake.driver) }) };
   };
   const read = (navigator: Navigator, url: string) => navigator.navigate({ operation: "read", url });
 
@@ -783,19 +748,6 @@ describe("opening a page in Camoufox", () => {
 
 // ------------------------------------------------------------ the command
 
-async function cli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const stdout = new PassThrough();
-  const stderr = new PassThrough();
-  let out = "";
-  let err = "";
-  stdout.on("data", (chunk) => (out += chunk));
-  stderr.on("data", (chunk) => (err += chunk));
-  const stdin = new PassThrough();
-  stdin.end();
-  const code = await main(argv, { stdin, stdout, stderr, env: {}, cwd: REPO });
-  return { code, stdout: out, stderr: err };
-}
-
 describe("navvi mcp, before anything starts", () => {
   it.each([
     ["no origin at all", ["mcp"], /at least one --allow-origin/],
@@ -821,10 +773,18 @@ describe("navvi mcp, before anything starts", () => {
 
 // ------------------------------------------------- a real client and browser
 
-describe("navvi mcp, through an MCP client", () => {
-  const browser = defaultBrowser(process.env);
+/** The provider the client tests name: the built-in one, or the fixture when `NAVVI_TEST_PROVIDER` says so. */
+const attached = process.env.NAVVI_TEST_PROVIDER === TEST_REMOTE;
+const provider = attached ? `${TEST_REMOTE}:fixture` : "local-process";
+
+describe(`navvi mcp, through an MCP client (${provider})`, () => {
+  // A browser the server attaches to is Chromium: Camoufox has no DevTools endpoint.
+  const browser = attached ? "chromium" : defaultBrowser(process.env);
+  // agent-browser drives the Chromium the server starts; Playwright drives Camoufox and a Chromium the server attaches to.
+  const driver = browser === "chromium" && !attached ? "agent-browser" : "playwright";
   let client: Client;
   let dead: string;
+  let remote: RemoteChromium | undefined;
   let stderr = "";
   /** How often a page whose outcome once depended on timing is read. */
   const REPEATS = 5;
@@ -845,9 +805,15 @@ describe("navvi mcp, through an MCP client", () => {
     outsider = await listen((_req, res) => res.end("outside"));
     site = await listen(pages);
     dead = await deadOrigin();
+    if (attached) {
+      remote = await startRemoteChromium();
+      const server = await connectTestRemote({ endpoint: remote.endpoint, origins: [site.origin, dead], provider });
+      client = server.client;
+      return;
+    }
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--allow-origin", site.origin, "--allow-origin", dead, "--allow-private-host", "127.0.0.1"],
+      args: ["--import", "tsx", resolve(REPO, "bin/cli.ts"), "mcp", "--provider", provider, "--allow-origin", site.origin, "--allow-origin", dead, "--allow-private-host", "127.0.0.1"],
       cwd: REPO,
       // Settings that would send loopback requests around a proxy; the server must not let them reach the browser.
       env: { ...(process.env as Record<string, string>), NO_PROXY: "127.0.0.1,localhost", no_proxy: "127.0.0.1,localhost", AGENT_BROWSER_PROXY_BYPASS: "127.0.0.1,localhost" },
@@ -860,6 +826,7 @@ describe("navvi mcp, through an MCP client", () => {
 
   afterAll(async () => {
     await client?.close();
+    await remote?.stop();
     await site?.close();
     await outsider?.close();
   });
@@ -877,7 +844,7 @@ describe("navvi mcp, through an MCP client", () => {
 
   it("reads a page: title, visible text and links with refs", async () => {
     const page = await read(`${site.origin}/`);
-    expect(page, stderr).toMatchObject({ outcome: "complete", source: `${site.origin}/`, status: 200, title: "Harbour Notes", browser, driver: browser === "chromium" ? "agent-browser" : "playwright" });
+    expect(page, stderr).toMatchObject({ outcome: "complete", source: `${site.origin}/`, status: 200, title: "Harbour Notes", browser, driver });
     expect(page.text).toContain("The ferry leaves at seven.");
     expect(page.text).not.toContain("words nobody can see");
     expect(page.links).toEqual([
@@ -1041,7 +1008,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 300_000);
 
-  it.runIf(browser === "camoufox")("gives the status of the page at the end of a redirect, when a page sent the tab to the redirect", async () => {
+  it.runIf(driver === "playwright")("gives the status of the page at the end of a redirect, when a page sent the tab to the redirect", async () => {
     const moved = await read(`${site.origin}/sub-hops`);
     expect(moved).toMatchObject({ outcome: "complete", status: 200, source: `${site.origin}/sub-hops`, url: `${site.origin}/tides`, title: "Tide table" });
     expect(moved.text).toContain("High water at noon.");
@@ -1050,7 +1017,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(failing.text).toBeUndefined();
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("reads the page a page sends the tab to once that page has loaded", async () => {
+  it.runIf(driver === "playwright")("reads the page a page sends the tab to once that page has loaded", async () => {
     // The page shows its text at once; its last script arrives two seconds later and asks another origin for something.
     // A read that took the text when the page had answered, and not when it had loaded, called the page complete.
     const page = await read(`${site.origin}/sub-slow`);
@@ -1060,7 +1027,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("waits for the page at the end of a form sent to the page's own address", async () => {
+  it.runIf(driver === "playwright")("waits for the page at the end of a form sent to the page's own address", async () => {
     // The first request of the navigation has the sender's address; the page that is read is the one the redirect ends at.
     const page = await read(`${site.origin}/sub-self`);
     expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-self`, url: `${site.origin}/slow`, title: "Slow page", refused: [outsider.origin] });
@@ -1068,7 +1035,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("reads a page the tab came back to, without a status", async () => {
+  it.runIf(driver === "playwright")("reads a page the tab came back to, without a status", async () => {
     const page = await read(`${site.origin}/sub-back`);
     // Two documents were asked for at this address, so which answer the text belongs to is not known.
     expect(page).toMatchObject({ outcome: "partial", source: `${site.origin}/sub-back`, title: "There and back" });
@@ -1076,7 +1043,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(page.text).toContain("it comes back");
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("gives up on a page the tab was sent to that does not load in ten seconds", async () => {
+  it.runIf(driver === "playwright")("gives up on a page the tab was sent to that does not load in ten seconds", async () => {
     const started = Date.now();
     const page = await read(`${site.origin}/sub-stuck`);
     expect(page).toMatchObject({ outcome: "blocked", source: `${site.origin}/sub-stuck`, reason: expect.stringContaining("had not loaded") });
@@ -1086,7 +1053,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(took).toBeLessThan(18_000);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("does not wait for a load when a redirect sends the tab out of the grant after a while", async () => {
+  it.runIf(driver === "playwright")("does not wait for a load when a redirect sends the tab out of the grant after a while", async () => {
     const started = Date.now();
     const page = await read(`${site.origin}/sub-late-leave`);
     expect(page).toMatchObject({ outcome: "denied", source: `${site.origin}/sub-late-leave`, reason: `the page redirected to ${outsider.origin}, which is not a granted origin` });
@@ -1100,7 +1067,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(outsider.seen).toEqual([]);
   }, 60_000);
 
-  it.runIf(browser === "camoufox")("gives the status of the last page when the tab is sent on twice", async () => {
+  it.runIf(driver === "playwright")("gives the status of the last page when the tab is sent on twice", async () => {
     const moved = await read(`${site.origin}/sub-twice`);
     expect(moved).toMatchObject({ outcome: "complete", status: 200, source: `${site.origin}/sub-twice`, url: `${site.origin}/tides`, title: "Tide table" });
     const failing = await read(`${site.origin}/sub-twice-broken`);
@@ -1114,7 +1081,7 @@ describe("navvi mcp, through an MCP client", () => {
     expect(moved.text).toContain("High water at noon.");
     const failing = await read(`${site.origin}/sub-inside-broken`);
     expect(failing).toMatchObject({ source: `${site.origin}/sub-inside-broken`, url: `${site.origin}/broken` });
-    if (browser === "camoufox") {
+    if (driver === "playwright") {
       // Playwright says which response is the tab's, so the status is the one of the page the tab was sent to.
       expect(moved).toMatchObject({ outcome: "complete", status: 200 });
       expect(failing).toMatchObject({ outcome: "blocked", status: 500 });
@@ -1158,8 +1125,26 @@ describe("navvi mcp, through an MCP client", () => {
     // The page remembers a browser by its cookie, so a browser that was not ended would be welcomed back.
     expect((await read(`${site.origin}/visit`)).text).toBe("First visit.");
     expect((await read(`${site.origin}/visit`)).text).toBe("Welcome back.");
-    expect(await navigate({ operation: "close" })).toMatchObject({ outcome: "complete", source: `${site.origin}/visit` });
+    const before = Date.now();
+    const closed = await navigate({ operation: "close" });
+    expect(closed).toMatchObject({ outcome: "complete", source: `${site.origin}/visit` });
+    // The receipt: who ended the session, why, when, and what became of the browser. Only a browser the server started is ended.
+    expect(closed.receipt).toMatchObject({
+      provider: attached ? TEST_REMOTE : "local-process",
+      account: attached ? "fixture" : null,
+      endedBy: "caller",
+      reason: "the caller asked to close",
+      browser: attached ? "left running" : "ended",
+    });
+    expect(closed.receipt!.session).not.toBe("");
+    const closedAt = Date.parse(closed.receipt!.closedAt);
+    expect(closedAt).toBeGreaterThanOrEqual(before);
+    expect(closedAt).toBeLessThanOrEqual(Date.now());
+    if (remote !== undefined) expect(remote.alive()).toBe(true);
     expect(await read(`${site.origin}/visit`)).toMatchObject({ outcome: "complete", text: "First visit." });
+    // Nothing was open after a close that found no session, so there is no receipt to give.
+    await navigate({ operation: "close" });
+    expect((await navigate({ operation: "close" })).receipt).toBeUndefined();
     expect(outsider.seen).toEqual([]);
   });
 });
