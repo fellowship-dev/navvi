@@ -99,7 +99,7 @@ const HOP_HEADERS = new Set(["proxy-connection", "proxy-authorization", "proxy-a
 const TLS_HANDSHAKE = 22;
 
 /**
- * The header every refusal carries, with the reason as its value. Without it an
+ * The header every refusal of the grant carries, with the reason as its value. Without it an
  * empty 403 over http could be the site's own, so the gateway drops the header
  * from what a site answers. Inside a tunnel it cannot: there only the answer to
  * CONNECT is the gateway's.
@@ -122,6 +122,10 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
   const origins = new Set(grant.origins);
   const endpoints = new Set(grant.origins.map(endpointOf));
   const sockets = new Set<Duplex>();
+  /** Plain http goes out through this gateway's own connections, so that closing it ends them, idle ones too. */
+  const agent = new http.Agent({ keepAlive: true, timeout: 5_000 });
+  /** Set by `close`. A name that is found after that leads nowhere. */
+  let closing = false;
   let current: { hosts: Set<string>; pending: Set<Promise<Verdict>> } | undefined;
   /** When the last request arrived, and how many are waiting for their decision. */
   let lastArrival = 0;
@@ -195,13 +199,14 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       // Only plain http arrives in this form; https arrives as CONNECT.
       if (url.protocol !== "http:" || origin === null || !origins.has(origin)) return refuse(403, "outside-grant");
       const verdict = await addressFor(url.hostname);
+      if (closing) return void res.destroy();
       if (!verdict.ok) return refuse(verdict.status, verdict.why);
       const headers: http.OutgoingHttpHeaders = {};
       for (const [name, value] of Object.entries(req.headers)) {
         if (value !== undefined && !HOP_HEADERS.has(name)) headers[name] = value;
       }
       headers.host = url.host;
-      const upstream = http.request({ host: verdict.address, port: url.port || 80, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false, timeout: UPSTREAM_TIMEOUT_MS });
+      const upstream = http.request({ agent, host: verdict.address, port: url.port || 80, method: req.method, path: `${url.pathname}${url.search}`, headers, setHost: false, timeout: UPSTREAM_TIMEOUT_MS });
       upstream.on("response", (answer) => {
         // Names and values alternate; a pair goes when its name is the gateway's own.
         const passed = answer.rawHeaders.filter((_, i, all) => all[i - (i % 2)]!.toLowerCase() !== REFUSED_HEADER);
@@ -210,7 +215,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       });
       upstream.on("timeout", () => upstream.destroy(new Error("upstream timeout")));
       upstream.on("error", () => {
-        if (res.headersSent) res.destroy();
+        if (closing || res.headersSent) res.destroy();
         else refuse(502);
       });
       req.pipe(upstream);
@@ -235,6 +240,7 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
       const port = target.port || "80";
       if (!endpoints.has(`${target.hostname}:${port}`)) return refuse(403, "Forbidden", "outside-grant");
       const verdict = await addressFor(target.hostname);
+      if (closing) return void client.destroy();
       if (!verdict.ok) return refuse(verdict.status, verdict.status === 403 ? "Forbidden" : "Bad Gateway", verdict.why);
       const upstream = net.connect({ host: verdict.address, port: Number(port), timeout: UPSTREAM_TIMEOUT_MS });
       sockets.add(upstream);
@@ -317,7 +323,9 @@ export async function startGateway(grant: Grant, resolve: HostResolver = default
     },
     close: () =>
       new Promise<void>((done) => {
+        closing = true;
         for (const socket of sockets) socket.destroy();
+        agent.destroy();
         server.close(() => done());
       }),
   };

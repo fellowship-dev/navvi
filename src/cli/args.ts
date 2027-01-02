@@ -606,7 +606,8 @@ Commands
   gateway                   The proxy navvi mcp gives its browser, alone, for code that reads pages
                             without one. Prints {"proxy":"http://127.0.0.1:<port>","granted":[...]} on one
                             line and runs until it is stopped (Ctrl-C or SIGTERM). It starts no browser.
-                            --allow-origin and --allow-private-host as for mcp. Takes no other flag.
+                            Takes --allow-origin and --allow-private-host as mcp does, --help, and no
+                            other flag.
 
 Input
   <prompt>                  What to extract or do, in plain words. Optional when --mode and --fields are given.

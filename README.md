@@ -320,8 +320,9 @@ refused one may be missing from `refused`. A request a page makes later than
 that half second is refused like any other and may be missing from the result. The grant covers HTTP, HTTPS and WebSocket requests. WebRTC is held by
 browser settings, not by the proxy: the server starts its browsers with them,
 and no test sends WebRTC traffic. The browser's own DNS lookups are not filtered. Another program on the
-same machine can use the proxy port while the server runs, and reaches only the
-granted origins through it. Page text is untrusted: the tool returns it as data,
+same machine can use the proxy port while the server runs, and through it
+connects only to the granted hosts and ports
+([what that holds and what it does not](#the-proxy-alone-navvi-gateway)). Page text is untrusted: the tool returns it as data,
 and what your agent does with it is your agent's policy.
 
 ### The proxy alone: `navvi gateway`
@@ -343,8 +344,8 @@ The port is a new one each time. From another terminal:
 curl --proxy http://127.0.0.1:49152 https://example.com/
 ```
 
-A request outside the grant is answered by the proxy and never sent. Every such
-refusal carries the header `x-navvi-refused`, which says why:
+A request outside the grant is answered by the proxy and never sent. Every
+refusal of the grant carries the header `x-navvi-refused`, which says why:
 
 | `x-navvi-refused` | Status | Meaning |
 |---|---|---|
@@ -356,14 +357,18 @@ refusal carries the header `x-navvi-refused`, which says why:
 - **https, or any tunnel:** look for the header in the proxy's answer to `CONNECT`.
   The proxy does not read or change what comes through an open tunnel, so a header
   in there is the site's.
-- **Not marked:** a 502 without the header over http means the granted site did
-  not answer, or is the site's own. A tunnel opened to a granted port and
-  then used for the scheme that was not granted is closed, with nothing passed on.
+- **Not marked:** a malformed request gets a 400. A tunnel opened to a granted
+  port and then used for the scheme that was not granted is closed, with nothing
+  passed on. A 502 without the header means the granted site could not be reached
+  or, over http, is the site's own.
 
 What to know before you use it:
 
 - **Any program on this machine can use the port while the command runs.** There
-  is no password. Through it a program reaches the granted origins and nothing else.
+  is no password. Through it a program connects only to the granted hosts and
+  ports. An ordinary client, such as `curl` or `fetch`, asks there for the site in
+  the address. A program that writes its own requests inside a tunnel can name
+  another site that the same server answers for, and the proxy does not see that.
 - It holds only what is sent through it. Code that ignores the proxy setting
   connects directly.
 - It does not read `robots.txt`. Your code has to.

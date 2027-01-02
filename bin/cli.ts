@@ -511,9 +511,8 @@ async function gateway(args: CliArgs, io: CliIo): Promise<number> {
     await runGateway({ ...command, stdout: io.stdout });
     return EXIT.ok;
   } catch (error) {
-    if (!(error instanceof GrantError)) throw error;
-    io.stderr.write(`navvi: ${error.message}\n`);
-    return EXIT.configuration;
+    if (error instanceof GrantError) throw new CliError(error.message);
+    throw new CliError(`navvi gateway stopped: ${error instanceof Error ? error.message : String(error)}`, EXIT.short);
   }
 }
 
