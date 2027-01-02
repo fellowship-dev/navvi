@@ -93,6 +93,11 @@ versions in both download commands: without one, `npx` takes the newest release,
 and navvi does not look for the browser build that release downloads. When the
 browser is missing, navvi's error is one line that names the pinned download command.
 
+npm 12 may report that it blocked the install scripts of navvi and agent-browser.
+Leave them blocked: the pinned commands download the browsers, and agent-browser
+finds the program in its own package when it runs. The Chromium download may also
+print a Playwright warning about project dependencies. The download goes on.
+
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
 
@@ -224,6 +229,19 @@ In an MCP client's configuration:
 }
 ```
 
+For Chromium, run `npx playwright@1.60.0 install chromium` in place of the Camoufox
+download above and add `"--browser", "chromium"` to `args`. If your site is already running at `http://127.0.0.1:3000`, use these `args`:
+
+```json
+"args": ["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", "http://127.0.0.1:3000", "--allow-private-host", "127.0.0.1"]
+```
+
+If the client cannot find `navvi`, give `command` the full path that
+`command -v navvi` prints in your shell. The client's `PATH` has to include
+`node` as well, because `navvi` is a Node script. A server that started writes one line to
+stderr, such as `navvi mcp: camoufox from local-process, granted https://example.com`.
+The browser starts with the first `read`, so that one can take longer than the next.
+
 **The tool.** `navigate` takes an `operation` and nothing that can carry code.
 A field it does not have, such as `script` or `selector`, is an input error and
 nothing is read:
@@ -231,7 +249,7 @@ nothing is read:
 | `operation` | Input | Result |
 |---|---|---|
 | `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
-| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. |
+| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. Refs still work after an address or a link was refused before it was opened. After a page that redirected out of the grant they do not: read again. |
 | `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. With no session open there is nothing to end and no receipt. The next `read` starts a new one. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
@@ -275,17 +293,45 @@ limit, `cut` in `page` says what, also when a whole field was left out. That doe
 When `page` itself is missing from a page that was read, it could not be read.
 
 **The provider.** `--provider` says where the browser runs, and it is
-required: there is no default provider and no fallback to another one.
-`local-process` is the one built in, a browser the server starts on this
-machine and ends itself. [docs/providers.md](docs/providers.md) is the contract
-every provider meets, and says how navvi attaches to a browser it did not
-start and when it refuses to.
+required: there is no default provider and no fallback to another one. Two are
+built in:
+
+| `--provider` | Where the browser runs | What holds the grant |
+|---|---|---|
+| `local-process` | On this machine: a browser the server starts and ends itself. | The proxy inside this server. |
+| `pylot:cloudflare/<recipe>` | In a box of [Pylot](https://github.com/fellowship-dev/pylot-devboxes), our devbox tool, started for the session; `close` asks Pylot to stop it and reports whether Pylot confirmed that. | The same proxy, inside a `navvi mcp` that runs in the box beside the browser. This server relays the tool to it. |
+
+```bash
+navvi mcp --provider pylot:cloudflare/<recipe> --allow-origin https://example.com
+```
+
+`pylot` needs the `pylot` command on this machine and a browser recipe of your
+Pylot Worker that declares a preview port and holds no credentials; the route
+and the recipe are always written out. It is not in a published release yet:
+run it from a checkout, as [docs/providers.md](docs/providers.md#the-pylot-provider)
+shows. The tool, the grant and the outcomes below are the same. What differs:
+
+- The first `read` that is not refused waits for the box, about four minutes. An MCP client gives
+  a tool call a time limit, often 60 seconds: raise it to ten minutes for this
+  provider. A client that gives up early gets its own timeout; the server goes
+  on starting the same box and answers a later read from it.
+- The session ends when the box's lease does. A `close` asks Pylot to stop
+  the box, and its receipt is written from Pylot's own record: `browser` is
+  `ended` only when that record confirms the stop, and `unknown` otherwise.
+- The grant holds the browser in the box, not the box: anything else in it has
+  open outbound access.
+
+[docs/providers.md](docs/providers.md) is the contract every provider meets,
+with [what `pylot` does at each step and what it does not hold](docs/providers.md#the-pylot-provider),
+and says how navvi attaches to a browser it did not start and when it refuses
+to.
 
 **The grant.** `--allow-origin` takes an exact origin: scheme, host and port.
 `https://example.com` does not cover `http://example.com`,
 `https://www.example.com` or `https://example.com:8443`. Repeat the flag for
 more origins. There is no pattern and no default: without an origin the server
-does not start. A local or private origin also needs
+does not start. The grant is fixed while the server runs: to change it, change
+the flags and restart the server. A local or private origin also needs
 `--allow-private-host <host>`, for example
 `--allow-origin http://127.0.0.1:3000 --allow-private-host 127.0.0.1`.
 
@@ -346,7 +392,8 @@ not drive Camoufox, so Playwright reads the page there. Visible text is what the
 page's body renders, and a link is a rendered `<a href>` with an http or https
 address, in document order, in both browsers. Camoufox starts without the ad
 blocker it bundles: in a browser's first seconds the blocker held a page's
-requests, and a page was read before they were sent. `--headed` shows the window.
+requests, and a page was read before they were sent. `--headed` shows the window
+with `local-process`; a provider that runs the browser on another machine refuses it.
 
 **What it does not do.** It does not sign in, fill forms, click, download or
 upload. A service worker's requests are held to the grant like any other, but a

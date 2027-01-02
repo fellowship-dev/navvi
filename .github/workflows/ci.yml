@@ -69,7 +69,8 @@ jobs:
   mcp:
     # `navvi mcp` through a real MCP client, with each browser: the tool list, a
     # read, a followed link, and an origin that was not granted and must see no request.
-    # Then the provider contract, and the same client tests on a Chromium the server did not launch.
+    # Then the provider contract, the same client tests on a Chromium the server did not launch, and the pylot
+    # provider with the pylot command replaced by a stand-in.
     name: MCP server (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -139,6 +140,19 @@ jobs:
         env:
           NAVVI_TEST_PROVIDER: test-remote
         run: npx vitest run tests/mcp.test.ts -t "through an MCP client"
+      - name: The pylot provider on a stand-in for the pylot command, through a real MCP client (Chromium)
+        # No Pylot account and no cloud: the stand-in's box runs this repository's navvi on the runner.
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_BROWSER: chromium
+          NAVVI_PYLOT_BROWSER: "1"
+        run: npx vitest run tests/pylot.test.ts
+      - name: The pylot provider on a stand-in for the pylot command, through a real MCP client (Camoufox)
+        if: ${{ !cancelled() }}
+        env:
+          NAVVI_BROWSER: camoufox
+          NAVVI_PYLOT_BROWSER: "1"
+        run: npx vitest run tests/pylot.test.ts
   push-actor:
     # The beta build on Apify follows every green main; `latest` stays a manual promote.
     # Needs the APIFY_TOKEN repository secret; without it the job is skipped, not failed.

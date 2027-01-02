@@ -31,13 +31,27 @@ One compiler, Jev first.
   and says what it left out. Nothing more is requested.
 - **Providers.** `navvi mcp` now takes `--provider`, and it is required: there
   is no default provider and no fallback. `local-process`, the browser the
-  server starts itself, is the one built in, and behaves as before.
+  server starts itself, behaves as before.
   [docs/providers.md](docs/providers.md) is the contract a provider meets
   (launch, ready, endpoint, reconnect, expiry, close) and `close` now returns a
   receipt: who ended the session, when, why, and what became of the browser.
   The server can read through a Chromium it did not launch, given its DevTools
   endpoint, under the same grant; it refuses to attach where the grant cannot be
-  shown to hold. No provider for a hosted browser is included.
+  shown to hold.
+- **The `pylot` provider.** `navvi mcp --provider pylot:cloudflare/<recipe>`
+  starts a box of Pylot, our devbox tool, copies navvi into it and runs
+  `navvi mcp` there beside the browser, so the grant is held in the box as it
+  is on one machine; the server on this machine relays the tool. The route and
+  the recipe are always written, a failed start returns a failure and nothing
+  else is tried. A recipe that holds credentials is refused. What the local
+  server refuses before it asks a browser starts no box. Ready is the navvi
+  in the box answering a tool listing, the session ends with the box's lease,
+  and `close` asks Pylot to stop the box and returns a receipt written from
+  Pylot's own record, which says whether the stop was confirmed and what the
+  record leaves out. The first
+  read takes minutes, so the client needs a tool-call time limit to match. It
+  needs the `pylot` command; no new dependency. What it does not hold is in
+  [docs/providers.md](docs/providers.md#the-pylot-provider).
 - **One compile core.** `navvi "<prompt>" <url>` and `navvi make` now compile a
   page template through the same code (`src/compile/template.ts`): declared data
   first (JSON-LD, meta), then the page's own JSON payloads, then DOM candidates

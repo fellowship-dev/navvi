@@ -35,8 +35,8 @@ describe("naming a provider", () => {
   const local = localProcess(browserPins());
   const remote = testRemote("http://127.0.0.1:9");
 
-  it("has one built-in provider, and it is not a default", () => {
-    expect(builtInProviders(browserPins()).map((provider) => provider.name)).toEqual(["local-process"]);
+  it("has two built-in providers, and neither is a default", () => {
+    expect(builtInProviders(browserPins()).map((provider) => provider.name)).toEqual(["local-process", "pylot"]);
     expect(() => chooseProvider(undefined, [local])).toThrow(/needs --provider; there is no default provider \(available: local-process\)/);
     expect(() => chooseProvider("  ", [local])).toThrow(ProviderError);
   });

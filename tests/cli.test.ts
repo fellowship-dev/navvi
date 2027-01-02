@@ -7,7 +7,7 @@ import { PassThrough, Writable } from "node:stream";
 import { INPUT_SHAPES } from "../src/spec/schema.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { main, type CliIo, type RunFn } from "../bin/cli.js";
-import { parseArgs } from "../src/cli/args.js";
+import { COMMANDS, parseArgs } from "../src/cli/args.js";
 import { telegramNotifier } from "../src/cli/notify.js";
 import { toCsv } from "../src/cli/output.js";
 import { QUESTIONS_END, QUESTIONS_START } from "../src/chooser/agent.js";
@@ -716,6 +716,14 @@ describe("agent surfaces (R35)", () => {
     expect(skill).toContain(QUESTIONS_START);
     expect(skill).toContain("--answers");
     expect(skill).toContain("docs/measurements.md");
+  });
+
+  it("SKILL.md names each explicit command in COMMANDS, and llms.txt names navvi mcp", () => {
+    const skill = readFileSync(join(REPO, "SKILL.md"), "utf8");
+    // `run` is the default and is never typed.
+    const unnamed = COMMANDS.filter((command) => command !== "run" && !new RegExp(`(?<![\\w-])navvi ${command}(?![\\w-])`).test(skill));
+    expect(unnamed).toEqual([]);
+    expect(readFileSync(join(REPO, "llms.txt"), "utf8")).toContain("`navvi mcp`");
   });
 
   it("README provides source installation; llms.txt links the skill", () => {

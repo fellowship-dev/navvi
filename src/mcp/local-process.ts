@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BrowserPins } from "../browser/relaunch.js";
 import { IDLE_TIMEOUT_MS, startAgentBrowser } from "./agent-browser.js";
 import { startPlaywright } from "./playwright.js";
-import { sessionOf, type Provider } from "./provider.js";
+import { OWN_BROWSERS, sessionOf, type Provider } from "./provider.js";
 
 /**
  * The built-in provider: a browser navvi starts itself, as a process on this
@@ -18,7 +18,7 @@ export function localProcess(pins: BrowserPins): Provider {
   return {
     name: LOCAL_PROCESS,
     account: "none",
-    browsers: ["camoufox", "chromium"],
+    browsers: OWN_BROWSERS,
     async launch(request) {
       const chromium = request.browser === "chromium";
       return sessionOf({

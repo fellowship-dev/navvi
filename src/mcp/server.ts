@@ -60,7 +60,8 @@ function describe(grant: Grant): string {
   ].join(" ");
 }
 
-export function createMcpServer(navigator: Navigator, grant: Grant, version: string): McpServer {
+/** `navigator` is what answers the tool: the `Navigator` of a browser this server holds to the grant, or the `Relay` to a navvi that holds it beside the browser. */
+export function createMcpServer(navigator: Pick<Navigator, "navigate">, grant: Grant, version: string): McpServer {
   const server = new McpServer({ name: "navvi", version });
   // The whole tool list. A client sees every tool this server has, and this is it.
   server.registerTool(
