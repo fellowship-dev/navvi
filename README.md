@@ -94,9 +94,10 @@ and navvi does not look for the browser build that release downloads. When the
 browser is missing, navvi's error is one line that names the pinned download command.
 
 Two warnings are expected. npm 12 says it blocked the install scripts of navvi and
-agent-browser: leave them blocked, because navvi's only downloads Camoufox, which
-the second line above does. Playwright says to install your project's dependencies
-first: there is no project here, and the download goes on.
+agent-browser: leave them blocked. The pinned commands download the browsers, and
+agent-browser finds the program in its own package when it runs. Playwright says to
+install your project's dependencies first: there is no project here, and the
+download goes on.
 
 No key and no signed-in CLI? `--decider agent` makes your coding agent answer the
 questions itself — see [Give it to your agent](#give-it-to-your-agent).
@@ -229,19 +230,19 @@ In an MCP client's configuration:
 }
 ```
 
-For Chromium, download it as in [Install](#install) and add `"--browser", "chromium"`
-to `args`. For a site on your own machine, name its host as well. This opens
-port 3000 and no other port of that host:
+For Chromium, run `npx playwright@1.60.0 install chromium` in place of the Camoufox
+download above and add `"--browser", "chromium"` to `args`. A site on your own machine needs its host named too. With these `args`
+Chromium reads `http://127.0.0.1:3000` and no other port of that host:
 
 ```json
 "args": ["mcp", "--provider", "local-process", "--browser", "chromium", "--allow-origin", "http://127.0.0.1:3000", "--allow-private-host", "127.0.0.1"]
 ```
 
 If the client cannot find `navvi`, give `command` the full path that
-`command -v navvi` prints in your shell. A server that started has written one
-line to stderr, such as `navvi mcp: camoufox from local-process, granted https://example.com`.
-The browser starts with the first `read`, so that one takes some seconds longer
-than the next.
+`command -v navvi` prints in your shell. The client's `PATH` has to include
+`node` as well, because `navvi` is a Node script. A server that started writes one line to
+stderr, such as `navvi mcp: camoufox from local-process, granted https://example.com`.
+The browser starts with the first `read`, so that one can take longer than the next.
 
 **The tool.** `navigate` takes an `operation` and nothing that can carry code.
 A field it does not have, such as `script` or `selector`, is an input error and
@@ -250,7 +251,7 @@ nothing is read:
 | `operation` | Input | Result |
 |---|---|---|
 | `read` | `url` | The page's title, its visible text and its links. Each link has a `ref`, its address and whether the grant covers it. |
-| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. When a link or an address is refused because it is outside the grant, the page before it is still the page last read, and its refs still work. When a page redirects out of the grant they do not: read again. |
+| `follow` | `ref` | The same, for a link of the page last read. A ref from an older page is refused. Refs still work after an address or a link was refused before it was opened. After a page that redirected out of the grant they do not: read again. |
 | `close` | | Ends the browser session and returns a `receipt`: who ended it, when, why, and what became of the browser. With no session open there is nothing to end and no receipt. The next `read` starts a new one. |
 
 There is no tool that runs a script, evaluates JavaScript, takes a shell command
